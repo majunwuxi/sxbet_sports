@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
+import GameCard from '../src/components/GameCard.vue'
 import GameDetailDialog from '../src/components/GameDetailDialog.vue'
 import { api } from '../src/api'
 
@@ -20,8 +21,15 @@ it.each([
   const wrapper = mount(GameDetailDialog, {props: {sport}, global: {stubs: {RouterLink: true}}})
   const dialog = wrapper.get('dialog').element as HTMLDialogElement
   dialog.showModal = vi.fn()
-  await wrapper.vm.open({id: 'g', provider: 'sxbet', sport, starts_at: new Date().toISOString(),
-    home_team: {source_name: 'Home'}, away_team: {source_name: 'Away'}})
+  const url = 'https://sx.bet/basketball/nba/event/L21371850/game-lines'
+  const game = {id: 'g', provider: 'sxbet', sport, starts_at: new Date().toISOString(),
+    external_id: 'L21371850', sx_event_url: url,
+    home_team: {source_name: 'Home'}, away_team: {source_name: 'Away'}}
+  const card = mount(GameCard, {props: {game, sport}})
+  expect(card.get('a[href^="https://sx.bet/"]').attributes('href')).toBe(url)
+  card.unmount()
+  await wrapper.vm.open(game)
+  expect(wrapper.get('.market-group-heading a').attributes('href')).toBe(url)
   expect(wrapper.findAll('.market-tile')).toHaveLength(3)
   expect(wrapper.get('.market-category-heading').text()).toContain(label)
   expect(wrapper.get('.outcome-button').text()).toContain('40.0%')

@@ -876,10 +876,11 @@ onActivated(() => {
 .football-selection-actions { display: flex; gap: 10px; margin-bottom: 4px; font-size: 12px; }
 .football-option-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
-  gap: 4px 10px;
-  max-height: 132px;
-  overflow: auto;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+@media (max-width: 900px) {
+  .football-option-grid { grid-template-columns: repeat(auto-fit, minmax(98px, 1fr)); }
 }
 .football-option-grid label {
   display: flex !important;

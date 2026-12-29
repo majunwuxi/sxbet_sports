@@ -3,10 +3,10 @@ import { formatDateTime, formatDateTimeSeconds } from '../utils/format'
 import { gameBindingName, gameStatusName } from '../utils/labels'
 
 type Team = { id: string; source_name: string; name_zh: string | null; translation_status: string; name_zh_source?: string | null; logo_url: string | null }
-type Game = { id: string; provider: string; starts_at: string; status: string; home_team: Team; away_team: Team; home_score: number | null; away_score: number | null; league: { name: string } | null; last_synced_at: string | null; result_binding_state: string | null; result_detected_at: string | null; result_check_at: string | null; has_matched_order: boolean }
+type Game = { id: string; sx_event_url?: string | null; provider: string; starts_at: string; status: string; home_team: Team; away_team: Team; home_score: number | null; away_score: number | null; league: { name: string } | null; last_synced_at: string | null; result_binding_state: string | null; result_detected_at: string | null; result_check_at: string | null; has_matched_order: boolean }
 
-defineProps<{ game: Game; sport: string; polyLoading?: boolean }>()
-const emit = defineEmits<{ detail: [game: Game]; follow: [game: Game]; poly: [game: Game] }>()
+defineProps<{ game: Game; sport: string }>()
+const emit = defineEmits<{ detail: [game: Game]; follow: [game: Game] }>()
 
 const name = (team: Team) => team.name_zh || team.source_name
 const teamNameNote = (game: Game) => [game.home_team, game.away_team].some(team => !team.name_zh) ? '中文名待补充' : ''
@@ -45,7 +45,7 @@ const googleSearchUrl = (game: Game) => {
     <div class="game-actions">
       <button class="text-button" @click="emit('detail', game)">查看详情</button>
       <button v-if="game.provider !== 'sxbet'" class="text-button" @click="emit('follow', game)">关注赛事</button>
-      <button class="text-button" :disabled="polyLoading" @click="emit('poly', game)">在 SX Bet 查看 ↗</button>
+      <a v-if="game.sx_event_url" class="text-button" :href="game.sx_event_url" target="_blank" rel="noopener noreferrer">在 SX Bet 查看 ↗</a>
       <a class="text-button" :href="googleSearchUrl(game)" target="_blank" rel="noopener noreferrer">Google 搜索 ↗</a>
     </div>
   </article>

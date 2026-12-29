@@ -59,7 +59,7 @@ const singleLoading = ref(false)
 const comboLoading = ref(false)
 
 const orderDialog = ref<HTMLDialogElement | null>(null)
-const orderSelection = ref<{ link: string; outcome: string; marketHash: string; isOutcomeOne: boolean; reference?: string; marketUrl?: string } | null>(null)
+const orderSelection = ref<{ link: string; outcome: string; marketHash: string; isOutcomeOne: boolean; reference?: string } | null>(null)
 
 const teamDialog = ref<HTMLDialogElement | null>(null)
 const editor = ref<Team | null>(null)
@@ -290,7 +290,6 @@ async function selectOutcome(event: any, market: any, outcome: any, index: strin
       isOutcomeOne: data.is_outcome_one,
       outcome: data.outcome_id,
       reference: outcome.price == null ? undefined : String(outcome.price),
-      marketUrl: 'https://sx.bet/',
     }
     await nextTick()
     if (orderSelection.value && !orderDialog.value?.open) orderDialog.value?.showModal()
@@ -615,8 +614,8 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
               <div class="market-group-heading">
                 <strong>{{ event.title || '市场事件' }}</strong>
                 <a
-                  v-if="event.slug"
-                  href="https://sx.bet/"
+                  v-if="detail.sx_event_url && event.id === detail.external_id"
+                  :href="detail.sx_event_url"
                   target="_blank"
                   rel="noopener noreferrer"
                 >

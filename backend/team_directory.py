@@ -188,6 +188,14 @@ def _directories():
         if key not in nba and nba.get(full_key):
             nba[key] = nba[full_key]
     football = _slim_directory(build_index('football', _football_records().values(), include_aliases=True))
+    # SX feed spellings are display-only. Never use them to confirm a market or result.
+    sx = json.loads((root / 'sxbet_football.json').read_text(encoding='utf-8'))
+    for alias, primary in sx['aliases'].items():
+        candidate = football.get(_normal(primary))
+        if candidate:
+            football.setdefault(_normal(alias), candidate)
+    for source, name in sx['translations'].items():
+        football.setdefault(_normal(source), (name, None))
     return {'football': football, 'nba': nba}
 
 

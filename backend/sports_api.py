@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field, model_validator
@@ -32,23 +34,42 @@ from .models import (
 )
 from .prefetch import objects_by_id
 
-FOOTBALL_COMPETITIONS: dict[str, str] = {
-    'epl': '英超',
-    'bundesliga': '德甲',
-    'serie_a': '意甲',
-    'la_liga': '西甲',
-    'ligue_1': '法甲',
-    'ucl': '欧冠',
-    'uel': '欧联',
-    'uecl': '欧协联',
-    'mls': 'MLS',
+# Stable settings keys, Chinese labels and SX Bet league IDs.
+FOOTBALL_COMPETITIONS = {
+    'epl': ('英超', ('29',)),
+    'bundesliga': ('德甲', ('244',)),
+    'serie_a': ('意甲', ('1113',)),
+    'la_liga': ('西甲', ('1114',)),
+    'ligue_1': ('法甲', ('1112',)),
+    'eredivisie': ('荷甲', ('237', '1330')),
+    'primeira_liga': ('葡超', ('1236',)),
+    'allsvenskan': ('瑞超', ('239',)),
+    'eliteserien': ('挪超', ('1624',)),
+    'veikkausliiga': ('芬超', ('1626',)),
+    'ucl': ('欧冠', ('30',)),
+    'uel': ('欧罗巴', ('31',)),
+    'uecl': ('欧协联', ('1309',)),
+    'acle': ('亚冠精英', ()),
+    'world_cup': ('世界杯', ('1715',)),
+    'world_cup_qualifiers': ('世预赛', ('1322', '1376')),
+    'euro': ('欧洲杯', ('1253', '1251', '1586')),
+    'nations_league': ('欧国联', ('1197',)),
+    'brasileirao': ('巴甲', ('1110',)),
+    'argentina': ('阿甲', ('1777',)),
+    'mls': ('美职联（MLS）', ('1115',)),
 }
 
-# UI keys are persisted in FootballDisplaySettings. SX leagues use numeric IDs.
-SX_FOOTBALL_IDS = {
-    'epl': '29', 'bundesliga': '244', 'serie_a': '1113', 'la_liga': '1114', 'ligue_1': '1112',
-    'ucl': '30', 'uel': '31', 'uecl': '1309', 'mls': '1115',
-}
+
+def sx_event_url(game, league):
+    if game.provider != 'sxbet' or not game.external_id or not league:
+        return None
+    route = {'football': ('soccer', '1X2'), 'nba': ('basketball', 'game-lines')}.get(game.sport)
+    slug = re.sub(r'[^a-z0-9]+', '-', (league.name or '').lower()).strip('-')
+    if not route or not slug or game.external_id in ('.', '..'):
+        return None
+    sport, group = route
+    return f"https://sx.bet/{sport}/{slug}/event/{quote(game.external_id, safe='')}/{group}"
+
 
 router = APIRouter(prefix='/api/v1')
 
@@ -96,6 +117,7 @@ def game_data(db, game, related=None):
         'id': str(game.id),
         'provider': game.provider,
         'external_id': game.external_id,
+        'sx_event_url': sx_event_url(game, league),
         'sport': game.sport,
         'starts_at': game.starts_at.isoformat(),
         'status': game.status,
@@ -138,11 +160,16 @@ def result_check_at(db, ids):
     return dict(rows.all())
 
 
-def football_competition_options():
-    groups: dict[str, list[str]] = {}
-    for ident, name in FOOTBALL_COMPETITIONS.items():
-        groups.setdefault(name, []).append(ident)
-    return {ids[0]: (name, ids) for name, ids in groups.items()}
+def selected_competitions(settings):
+    return settings.competition_ids if settings else list(FOOTBALL_COMPETITIONS)
+
+
+def sx_league_filter(selected):
+    ids = [ident for key in selected if key in FOOTBALL_COMPETITIONS for ident in FOOTBALL_COMPETITIONS[key][1]]
+    match = League.external_id.in_(ids)
+    if 'acle' in selected:
+        match |= func.lower(func.trim(League.name)).in_(('afc champions league elite', 'afc champions league elite (acle)'))
+    return select(League.id).where(League.provider == 'sxbet', League.sport == 'football', match)
 
 
 class FootballDisplayBody(BaseModel):
@@ -156,9 +183,9 @@ def get_football_display(request: Request):
         return envelope(
             request,
             {
-                'competition_ids': settings.competition_ids if settings else None,
+                'competition_ids': selected_competitions(settings),
                 'options': [
-                    {'id': ident, 'label': name} for ident, (name, _) in football_competition_options().items()
+                    {'id': ident, 'label': name} for ident, (name, _) in FOOTBALL_COMPETITIONS.items()
                 ],
             },
         )
@@ -167,7 +194,7 @@ def get_football_display(request: Request):
 @router.put('/system/football-display')
 def save_football_display(request: Request, body: FootballDisplayBody):
     selected = body.competition_ids
-    options = football_competition_options()
+    options = FOOTBALL_COMPETITIONS
     if selected is not None:
         if set(selected) - options.keys():
             return auth.error(request, 422, 'VALIDATION_ERROR', '包含不支持的足球联赛')
@@ -235,20 +262,10 @@ def games(
         league_filter = False
         if sport == 'football' and not all_leagues:
             settings = db.get(FootballDisplaySettings, 1)
-            if settings and settings.competition_ids is not None:
+            selected = selected_competitions(settings)
+            if selected is not None:
                 league_filter = True
-                options = football_competition_options()
-                league_ids = [
-                    SX_FOOTBALL_IDS[ident]
-                    for selected in settings.competition_ids
-                    if selected in options
-                    for ident in options[selected][1]
-                ]
-                query = query.where(
-                    Game.league_id.in_(
-                        select(League.id).where(League.provider == 'sxbet', League.external_id.in_(league_ids))
-                    )
-                )
+                query = query.where(Game.league_id.in_(sx_league_filter(selected)))
         order = (Game.starts_at.desc(), Game.id.desc()) if not upcoming else (Game.starts_at, Game.id)
         rows = list(db.scalars(query.order_by(*order).limit(limit + 1)))
         more = len(rows) > limit

@@ -13,7 +13,7 @@ import { formatDateTime } from '../utils/format'
 import { notifyComboDraftChanged } from '../utils/comboDraft'
 
 type Team = { id: string; source_name: string; name_zh: string | null; translation_status: string; name_zh_source?: string | null; logo_url: string | null }
-type Game = { id: string; provider: string; starts_at: string; status: string; home_team: Team; away_team: Team; home_score: number | null; away_score: number | null; league: {name:string} | null; last_synced_at:string | null; result_binding_state:string | null; result_detected_at:string | null; result_check_at:string | null; has_matched_order:boolean }
+type Game = { id: string; sx_event_url?: string | null; provider: string; starts_at: string; status: string; home_team: Team; away_team: Team; home_score: number | null; away_score: number | null; league: {name:string} | null; last_synced_at:string | null; result_binding_state:string | null; result_detected_at:string | null; result_check_at:string | null; has_matched_order:boolean }
 const route=useRoute()
 const comboKey='sxbet_parlay_legs'
 type DraftLeg={market_link_id:string;outcome_id:string;label:string;reference_price?:string|null}
@@ -306,10 +306,6 @@ async function followGame(game:Game) {
   finally { followBusy.value=null }
 }
 function closeDetail(){detailModal.value?.close()}
-const polySlugs=new Map<string,string>(),polyBusy=ref<string|null>(null)
-async function openPolymarket(_game:Game){
-  window.open('https://sx.bet/','_blank','noopener,noreferrer')
-}
 async function showDetail(game:Game) {
   await (detailModal.value?.open(game) ?? Promise.resolve())
 }
@@ -397,7 +393,7 @@ onDeactivated(()=>{
     <div class="games-list">
       <template v-for="group in dayGroups" :key="group.key">
         <div class="day-divider" role="separator"><span>{{group.label}}</span></div>
-        <GameCard v-for="game in group.games" :key="game.id" :game="game" :sport="sport()" :poly-loading="polyBusy===game.id" @detail="showDetail" @follow="followGame" @poly="openPolymarket" />
+        <GameCard v-for="game in group.games" :key="game.id" :game="game" :sport="sport()" @detail="showDetail" @follow="followGame" />
       </template>
     </div>
     <button v-if="next" class="primary more" :disabled="loading" @click="load(true)">加载更多</button>

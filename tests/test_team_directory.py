@@ -219,3 +219,28 @@ def test_polymarket_nba_short_names_have_chinese_and_keep_source_icon():
         assert result['logo_url']=='https://example.test/source-icon.png'
     assert display_team(team('Pelicans',sport='football'))['name_zh'] is None
     assert display_team(team('Pelican',sport='nba'))['name_zh'] is None
+
+
+def test_sx_football_display_aliases_and_manual_priority():
+    for source, expected in [('Leeds United', '利兹联'), ('Brighton and Hove Albion', '布莱顿'),
+                             ('Brighton & Hove Albion', '布莱顿'), ('Newcastle United', '纽卡斯尔联')]:
+        rendered = display_team(team(source))
+        assert rendered['name_zh'] == expected
+        assert rendered['logo_url']
+        assert rendered['source_name'] == source
+    assert display_team(team('Leeds United', name_zh='手动名称'))['name_zh'] == '手动名称'
+    assert display_team(team('Leeds United U21'))['name_zh'] is None
+    assert display_team(team('Leeds United', sport='nba'))['name_zh'] is None
+
+
+def test_sx_football_supplement_resolves_all_entries():
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / 'backend' / 'team_data' / 'sxbet_football.json'
+    directory = json.loads(path.read_text(encoding='utf-8'))
+    for source, target in directory['aliases'].items():
+        expected = display_team(team(target))['name_zh']
+        assert expected and display_team(team(source))['name_zh'] == expected, source
+    for source, expected in directory['translations'].items():
+        assert display_team(team(source))['name_zh'] == expected, source
