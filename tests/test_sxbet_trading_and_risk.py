@@ -157,3 +157,88 @@ def test_adapter_sign_submit_and_cancel():
     cancel_res = adapter.cancel_order("ord-123")
     assert cancel_res["status"] == "success"
     assert calls["cancel_ids"] == ["ord-123"]
+
+
+def test_adapter_proxy_balance_health_and_inspect():
+    acct = Account.create()
+    settings = _make_settings(acct)
+    assert settings.sx_rpc_url is None
+
+    proxy_addr = "0x1111111111111111111111111111111111111111"
+    escrow_addr = "0x890482680C3a0116aBB003B17e7D694D13a6c1eB"
+    usdc_addr = "0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b"
+
+    class FakeProxyClient:
+        def get_metadata_obv3(self, *, fresh: bool = False):
+            return {
+                "chainId": 4162,
+                "domain": {
+                    "name": "OBv3 Escrow",
+                    "version": "1",
+                    "chainId": 4162,
+                    "verifyingContract": escrow_addr,
+                },
+                "activeAsset": {
+                    "symbol": "USDC",
+                    "baseToken": usdc_addr,
+                    "escrowAddress": escrow_addr,
+                    "decimals": 6,
+                },
+                "limits": {"orderSizeMinimum": "1"},
+                "oddsLadderStepSize": 125,
+                "maintenancePostOnlyMode": False,
+            }
+
+        def get_realtime_token(self, api_key):
+            return "tok_123"
+
+        def get_balance_v3(self, api_key):
+            assert api_key == "test_sx_api_key"
+            return [
+                {
+                    "userAddress": acct.address,
+                    "wallet": proxy_addr,
+                    "tokenAddress": usdc_addr,
+                    "escrowAddress": escrow_addr,
+                    "availableAmount": "39000000",
+                    "pendingAvailableAmount": "0",
+                    "escrowedAmount": "5000000",
+                    "pendingEscrowAmount": "0",
+                }
+            ]
+
+        def get_orderbook_snapshot(self, market_hash, api_key, *, show_taker_perspective=True):
+            return {
+                "version": "9",
+                "outcomeOne": [{"percentageOdds": str(50 * 10**18)}],
+                "outcomeTwo": [{"percentageOdds": str(50 * 10**18)}],
+            }
+
+    adapter = SxBetAdapter(settings, settings.wallets[0], client=FakeProxyClient())
+    health = adapter.check_wallet_health()
+    assert health["ok"] is True
+    assert health["balance"] == "39"
+    assert health["escrowed_balance"] == "5"
+    assert health["allowance_status"] == "proxy_escrow"
+    assert health["balance_source"] == "obv3_api"
+    assert health["proxy_wallet"] == proxy_addr
+
+    inspection = adapter.inspect_order(
+        market_hash="0x" + "bb" * 32,
+        base_token=usdc_addr,
+        stake=Decimal(20),
+        percentage_odds=50 * 10**18,
+        time_in_force="IOC",
+    )
+    assert inspection.balance == Decimal(39)
+    assert inspection.allowance_status == "proxy_escrow"
+
+    with pytest.raises(TradingError) as exc_info:
+        adapter.inspect_order(
+            market_hash="0x" + "bb" * 32,
+            base_token=usdc_addr,
+            stake=Decimal(40),
+            percentage_odds=50 * 10**18,
+            time_in_force="IOC",
+        )
+    assert exc_info.value.code == "balance_insufficient"

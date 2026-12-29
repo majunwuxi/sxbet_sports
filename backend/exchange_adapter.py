@@ -182,9 +182,54 @@ class SxBetAdapter:
         except SxBetApiError as exc:
             raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
 
+    def get_proxy_balance(
+        self, base_token: str, escrow_address: str = "", decimals: int = 6
+    ) -> dict[str, Any] | None:
+        if not hasattr(self.client, "get_balance_v3"):
+            return None
+        try:
+            cred = self._credential()
+            rows = self.client.get_balance_v3(cred.sx_api_key.get_secret_value())
+        except (SxBetApiError, TradingError):
+            return None
+        dict_rows = [row for row in rows if isinstance(row, dict)]
+        if not dict_rows:
+            return None
+        target_token = (base_token or "").lower()
+        target_escrow = (escrow_address or "").lower()
+        selected: dict[str, Any] | None = None
+        if target_token and target_escrow:
+            selected = next(
+                (
+                    row
+                    for row in dict_rows
+                    if str(row.get("tokenAddress") or "").lower() == target_token
+                    and str(row.get("escrowAddress") or "").lower() == target_escrow
+                ),
+                None,
+            )
+        if selected is None and target_token:
+            selected = next(
+                (row for row in dict_rows if str(row.get("tokenAddress") or "").lower() == target_token),
+                None,
+            )
+        if selected is None:
+            selected = dict_rows[0]
+        return {
+            "available": base_units_to_decimal(selected.get("availableAmount") or "0", decimals),
+            "escrowed": base_units_to_decimal(selected.get("escrowedAmount") or "0", decimals),
+            "pending_available": base_units_to_decimal(selected.get("pendingAvailableAmount") or "0", decimals),
+            "pending_escrow": base_units_to_decimal(selected.get("pendingEscrowAmount") or "0", decimals),
+            "proxy_wallet": str(selected.get("wallet") or "").lower() or None,
+            "user_address": str(selected.get("userAddress") or "").lower() or None,
+        }
+
     def get_balance_and_allowance(
         self, base_token: str, spender: str, decimals: int = 6
     ) -> tuple[Decimal | None, Decimal | None, str]:
+        proxy_info = self.get_proxy_balance(base_token, spender, decimals)
+        if proxy_info is not None:
+            return proxy_info["available"], proxy_info["available"], "proxy_escrow"
         if not self.settings.sx_rpc_url:
             return None, None, "rpc_unconfigured"
         try:
@@ -231,30 +276,66 @@ class SxBetAdapter:
         except TradingError as exc:
             steps.append({"step": "api_key", "ok": False, "detail": exc.message})
 
-        balance, allowance, allow_status = self.get_balance_and_allowance(base_token, escrow, decimals)
-        if allow_status == "rpc_unconfigured":
-            steps.append({"step": "rpc", "ok": False, "detail": "未配置 SXBET_SX_RPC_URL"})
-        elif allow_status == "unknown":
-            steps.append({"step": "rpc", "ok": False, "detail": "无法读取链上余额与授权"})
-        else:
+        proxy_info = self.get_proxy_balance(base_token, escrow, decimals)
+        proxy_wallet: str | None = None
+        escrowed: Decimal | None = None
+        if proxy_info is not None:
+            balance = proxy_info["available"]
+            escrowed = proxy_info["escrowed"]
+            allowance = balance
+            allow_status = "proxy_escrow"
+            balance_source = "obv3_api"
+            proxy_wallet = proxy_info["proxy_wallet"]
+            detail = f"OBv3 Proxy 可用余额 {canonical_decimal(balance)} {symbol}"
+            if escrowed > 0:
+                detail = f"{detail}（托管中 {canonical_decimal(escrowed)} {symbol}）"
             steps.append(
                 {
                     "step": "balance",
-                    "ok": balance is not None and balance > 0,
-                    "detail": f"余额 {canonical_decimal(balance)} {symbol}" if balance is not None else "未知",
+                    "ok": balance > 0 or escrowed > 0,
+                    "detail": detail,
                 }
             )
             steps.append(
                 {
-                    "step": "allowance",
-                    "ok": allow_status == "approved",
-                    "detail": f"Escrow 授权 {canonical_decimal(allowance)} {symbol}" if allowance is not None else "未授权",
+                    "step": "proxy_wallet",
+                    "ok": True,
+                    "detail": (
+                        f"OBv3 Proxy 钱包 {proxy_wallet}（无需 EOA 手动授权）"
+                        if proxy_wallet
+                        else "OBv3 Proxy 钱包已就绪（无需 EOA 手动授权）"
+                    ),
                 }
             )
+        else:
+            balance_source = "rpc"
+            balance, allowance, allow_status = self.get_balance_and_allowance(base_token, escrow, decimals)
+            if allow_status == "rpc_unconfigured":
+                steps.append({"step": "rpc", "ok": False, "detail": "未配置 SXBET_SX_RPC_URL"})
+            elif allow_status == "unknown":
+                steps.append({"step": "rpc", "ok": False, "detail": "无法读取链上余额与授权"})
+            else:
+                steps.append(
+                    {
+                        "step": "balance",
+                        "ok": balance is not None and balance > 0,
+                        "detail": f"余额 {canonical_decimal(balance)} {symbol}" if balance is not None else "未知",
+                    }
+                )
+                steps.append(
+                    {
+                        "step": "allowance",
+                        "ok": allow_status == "approved",
+                        "detail": f"Escrow 授权 {canonical_decimal(allowance)} {symbol}" if allowance is not None else "未授权",
+                    }
+                )
         return {
             "ok": all(step["ok"] for step in steps),
             "steps": steps,
             "balance": canonical_decimal(balance) if balance is not None else None,
+            "escrowed_balance": canonical_decimal(escrowed) if escrowed is not None else None,
+            "balance_source": balance_source,
+            "proxy_wallet": proxy_wallet,
             "allowance": canonical_decimal(allowance) if allowance is not None else None,
             "allowance_status": allow_status,
             "symbol": symbol,
@@ -304,7 +385,7 @@ class SxBetAdapter:
         balance, allowance, allow_status = self.get_balance_and_allowance(token_addr, escrow, decimals)
         if balance is not None and balance < stake:
             raise TradingError("balance_insufficient", f"钱包 {symbol} 余额不足")
-        if allowance is not None and allowance < stake:
+        if allow_status != "proxy_escrow" and allowance is not None and allowance < stake:
             raise TradingError("allowance_insufficient", f"OBv3 Escrow {symbol} 授权额度不足，请先在链上授权")
 
         return OrderInspection(

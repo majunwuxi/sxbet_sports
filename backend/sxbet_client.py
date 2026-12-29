@@ -101,8 +101,21 @@ class SxBetClient:
 
         if response.status_code == 429:
             raise SxBetApiError("sx_rate_limited", "SX Bet 接口限频，请稍后重试", status_code=429, retry_after=_retry_after(response))
-        if response.status_code == 401 or response.status_code == 403:
-            raise SxBetApiError("sx_unauthorized", "SX Bet API Key 无效或无权限", status_code=response.status_code)
+        if response.status_code in (401, 403):
+            detail = ""
+            try:
+                err_body = response.json()
+                if isinstance(err_body, dict):
+                    detail = str(err_body.get("message") or "").strip()
+            except ValueError:
+                detail = ""
+            if response.status_code == 401:
+                msg = "SX Bet API Key 无效（401）"
+            else:
+                msg = "SX Bet 拒绝访问，可能受地区或权限限制（403）"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise SxBetApiError("sx_unauthorized", msg, status_code=response.status_code)
         if response.status_code >= 500:
             raise SxBetApiError("sx_server_error", f"SX Bet 服务异常 ({response.status_code})", status_code=response.status_code)
 
@@ -239,6 +252,15 @@ class SxBetClient:
             return data
         if isinstance(data, dict) and isinstance(data.get("fills"), list):
             return data["fills"]
+        return []
+
+    def get_balance_v3(self, api_key: str) -> list[dict[str, Any]]:
+        body = self._request("GET", "/user/balance-v3", api_key=api_key)
+        data = body.get("data")
+        if isinstance(data, dict) and isinstance(data.get("balances"), list):
+            return data["balances"]
+        if isinstance(data, list):
+            return data
         return []
 
     def get_realtime_token(self, api_key: str) -> str:

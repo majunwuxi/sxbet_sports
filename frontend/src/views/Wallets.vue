@@ -100,8 +100,13 @@ onMounted(() => {
         <section v-if="selected" class="welcome-card" style="margin-top:16px;">
           <h2 style="margin-top:0;">{{ selected.label }}</h2>
           <p class="muted">钱包地址：<code>{{ selected.wallet_address }}</code></p>
+          <p v-if="selected.proxy_wallet" class="muted">OBv3 Proxy 钱包：<code>{{ selected.proxy_wallet }}</code></p>
           <p class="muted">签名地址：<code>{{ selected.signer_address }}</code></p>
-          <p>
+          <p v-if="selected.balance_source === 'obv3_api'">
+            可用余额：<strong>{{ selected.balance ?? '—' }} {{ selected.symbol || 'USDC' }}</strong>
+            · 托管/挂单中：<strong>{{ selected.escrowed_balance ?? '0' }} {{ selected.symbol || 'USDC' }}</strong>
+          </p>
+          <p v-else>
             可用余额：<strong>{{ selected.balance ?? '—' }} {{ selected.symbol || 'USDC' }}</strong>
             · Escrow 授权：<strong>{{ selected.allowance ?? '—' }} {{ selected.symbol || 'USDC' }}</strong>
           </p>
