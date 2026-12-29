@@ -67,6 +67,8 @@ function removeDraftLeg(id:string){
 }
 const detailModal=ref<InstanceType<typeof GameDetailDialog>|null>(null)
 const games=ref<Game[]>([]), next=ref<string|null>(null), message=ref(''), loading=ref(false), menuOpen=ref(false)
+const allLeagues = ref(false)
+const leagueFilter = ref(false)
 const lastSync=ref<{status:string;error_code:string|null;started_at:string|null;scheduled_for:string}|null>(null)
 const selectedRange=ref('upcoming')
 const bindingSummary=ref<any>(null),bindingSummaryLoading=ref(false),bindingSummaryError=ref(''),bindingActionError=ref(''),bindingBusy=ref<string|null>(null),expandedBinding=ref<string|null>(null)
@@ -142,12 +144,14 @@ async function load(append=false, silent=false) {
   try {
     const pageLimit = selectedRange.value === 'history' ? HISTORY_PAGE_LIMIT : UPCOMING_PAGE_LIMIT
     const query=new URLSearchParams({sport:currentSport,limit:pageLimit})
+    if(currentSport==='football' && allLeagues.value) query.set('all_leagues','true')
     if(route.query.watched==='1')query.set('watched','true')
     if(selectedRange.value==='history') { const now=new Date(); query.set('from','2000-01-01T00:00:00Z'); query.set('to',now.toISOString()) }
     if(append && next.value) query.set('cursor',next.value)
     const [result, runs]=await Promise.all([api('/games?'+query),api('/sync-runs?sport='+currentSport+'&limit=1')])
     if (revision !== loadRevision || sport() !== currentSport) return
     lastRefreshedAt = Date.now()
+    leagueFilter.value = Boolean(result.league_filter)
     lastSync.value=runs.items[0] || null
     if (append) {
       games.value = [...games.value, ...result.items]
@@ -337,6 +341,7 @@ watch(
     hasLoadedMore=false
     menuOpen.value=false
     closeDetail()
+    allLeagues.value = false
     selectedRange.value='upcoming'
     load()
     loadBindingSummary()
@@ -382,12 +387,13 @@ onDeactivated(()=>{
     <div class="page-heading"><div><h1>{{title()}}</h1><p class="muted">时间显示为北京时间；赛事由配置的数据源提供。</p></div></div>
     <ResultBindingSummary id="binding-summary" v-if="sport()==='football'" :summary="bindingSummary" :loading="bindingSummaryLoading" :error="bindingSummaryError" :action-error="bindingActionError" :busy="bindingBusy" :expanded="expandedBinding" @refresh="loadBindingSummary" @open="openSummaryBinding" @confirm="confirmSummaryBinding" @retry="retrySummaryBinding" @retry-all="retryAllSummaryBindings" />
     <div class="game-tools"><RouterLink :to="{query:route.query.watched==='1'?{}:{watched:'1'}}">{{route.query.watched==='1'?'查看全部赛事':'只看关注'}}</RouterLink><label for="range">赛事范围</label><select id="range" v-model="selectedRange" @change="load()"><option value="upcoming">{{sport()==='football'?'过去 2 小时 30 分至未来 18 小时':'过去 3 小时至未来 18 小时'}}</option><option value="history">历史赛事</option></select><button class="text-button" @click="load()">刷新</button>
+      <button v-if="sport()==='football' && (leagueFilter || allLeagues)" class="text-button" @click="allLeagues = !allLeagues; load()">{{ allLeagues ? '恢复联赛筛选' : '查看全部联赛' }}</button>
       <a v-if="sport()==='football'" href="#binding-summary" class="binding-link">
         赛果绑定 <strong v-if="bindingSummaryError || bindingActionError">查看异常</strong>
         <strong v-else-if="bindingSummary?.totals?.needs_review">{{ bindingSummary.totals.needs_review }} 待确认</strong> ↑
       </a>
     </div>
-    <p class="muted" v-if="lastSync">{{lastSync.started_at ? '最近同步' : '计划同步'}}：{{formatDateTime(lastSync.started_at || lastSync.scheduled_for)}} UTC+8 · {{lastSync.status === 'succeeded' ? '成功' : lastSync.status === 'failed' ? '失败' : lastSync.status === 'queued' ? '排队中' : lastSync.status === 'running' ? '进行中' : '未知'}}<span v-if="lastSync.error_code">（{{lastSync.error_code}}）</span></p><p class="muted" v-else>尚无同步记录。</p><p v-if="!detailModal?.isOpen" role="status" class="form-message">{{message}}</p><p v-if="loading && !games.length">正在加载…</p><p v-else-if="!games.length && !message" class="muted">暂无已保存赛事。若尚未同步，请先配置数据源并运行同步命令。</p>
+    <p class="muted" v-if="lastSync">{{lastSync.started_at ? '最近同步' : '计划同步'}}：{{formatDateTime(lastSync.started_at || lastSync.scheduled_for)}} UTC+8 · {{lastSync.status === 'succeeded' ? '成功' : lastSync.status === 'failed' ? '失败' : lastSync.status === 'queued' ? '排队中' : lastSync.status === 'running' ? '进行中' : '未知'}}<span v-if="lastSync.error_code">（{{lastSync.error_code}}）</span></p><p class="muted" v-else>尚无同步记录。</p><p v-if="!detailModal?.isOpen" role="status" class="form-message">{{message}}</p><p v-if="loading && !games.length">正在加载…</p><p v-else-if="!games.length && !message" class="muted">{{ leagueFilter ? '所选联赛在当前范围内暂无赛事，可点击“查看全部联赛”。' : '当前范围内暂无符合条件的赛事。' }}</p>
     <div class="games-list">
       <template v-for="group in dayGroups" :key="group.key">
         <div class="day-divider" role="separator"><span>{{group.label}}</span></div>

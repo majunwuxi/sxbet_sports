@@ -117,7 +117,7 @@ def test_discover_events_paginates_and_stops_on_repeated_next_key():
     calls: list[tuple[bool, int, str | None]] = []
 
     class FakeClient:
-        def get_active_markets(self, *, sport_ids=None, league_ids=None, only_main_line=False, page_size=50, next_key=None):
+        def get_active_markets(self, *, sport_ids=None, league_ids=None, only_main_line=False, page_size=50, next_key=None, event_id=None, game_time=None):
             calls.append((only_main_line, page_size, next_key))
             if next_key is None:
                 return {
@@ -169,3 +169,26 @@ def test_discover_events_paginates_and_stops_on_repeated_next_key():
     assert len(events) == 1
     assert len(events[0].markets) == 2
     assert {m.category for m in events[0].markets} == {"moneyline", "totals"}
+
+
+def test_live_detail_uses_exact_event_and_exposes_taker_prices():
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    from backend.live_markets import fetch_live_markets
+
+    client = Mock()
+    now = datetime.now(UTC)
+    row = dict(marketHash="0x" + "ac"*32, sportXeventId="L21371850", sportId=1, leagueId=1,
+               teamOneName="Atlanta Hawks", teamTwoName="Chicago Bulls", type=226,
+               outcomeOneName="Atlanta Hawks", outcomeTwoName="Chicago Bulls", gameTime=int(now.timestamp()))
+    client.get_active_markets.return_value = {"markets": [row, dict(row, sportXeventId="wrong", marketHash="0x"+"bb"*32)]}
+    client.get_orderbook_snapshot.return_value = {"outcomeTwo": [{"percentageOdds": str(4*10**19), "size": "123"}]}
+    data = fetch_live_markets(client, source_id="L21371850", sport="nba", starts_at=now,
+                              home="Atlanta Hawks", away="Chicago Bulls", api_key="test")
+    assert client.get_active_markets.call_args.kwargs["event_id"] == "L21371850"
+    event, = data["events"]
+    market, = event["markets"]
+    assert market["id"] == row["marketHash"] and market["category"] == "moneyline"
+    assert market["accepting_orders"] and not market["closed"]
+    assert [o["price"] for o in market["outcomes"]] == [None, "0.4"]

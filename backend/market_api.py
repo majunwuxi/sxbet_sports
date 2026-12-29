@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Request
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -258,6 +259,59 @@ def trigger_refresh_markets(request: Request, game_id: uuid.UUID):
             default_base_token=settings.sx_default_base_token,
         )
     return ok(request, {"game_id": str(game_id), "status": "refreshed" if status == "started" else status})
+
+
+class SelectionBody(BaseModel):
+    event_id: str
+    market_id: str = Field(pattern=r"^0x[0-9a-fA-F]{64}$")
+    outcome_index: int = Field(ge=0, le=1)
+    outcome_label: str
+
+
+@router.post("/games/{game_id}/prepare-selection")
+def prepare_selection(request: Request, game_id: uuid.UUID, body: SelectionBody):
+    engine = request.app.state.engine
+    with Session(engine) as db:
+        game = db.get(Game, game_id)
+        if not game or game.provider != "sxbet" or game.external_id != body.event_id:
+            return auth.error(request, 409, "event_mismatch", "赛事已变化，请刷新详情")
+    refreshed = trigger_refresh_markets(request, game_id)
+    if not isinstance(refreshed, dict):
+        return refreshed
+    with Session(engine) as db:
+        row = db.execute(
+            select(Game, MarketLink, SxMarket, SxOutcome)
+            .join(MarketLink, MarketLink.game_id == Game.id)
+            .join(SxMarket, SxMarket.id == MarketLink.market_id)
+            .join(SxEvent, SxEvent.id == SxMarket.sx_event_id)
+            .join(SxOutcome, SxOutcome.market_id == SxMarket.id)
+            .where(
+                Game.id == game_id, Game.external_id == body.event_id,
+                SxEvent.sport_x_event_id == body.event_id, SxMarket.market_hash == body.market_id.lower(),
+                SxOutcome.outcome_index == body.outcome_index, SxOutcome.label == body.outcome_label,
+            )
+        ).one_or_none()
+        if not row or trading_blockers(db, row[1]):
+            return auth.error(request, 409, "market_unavailable", "盘口或选项已变化，请刷新详情")
+        game, link, market, outcome = row
+        return ok(request, {
+            "game_id": str(game.id), "market_link_id": str(link.id), "outcome_id": str(outcome.id),
+            "market_hash": market.market_hash, "market_question": market.question,
+            "is_outcome_one": outcome.is_outcome_one, "outcome_label": outcome.label,
+            "home": db.get(Team, game.home_team_id).source_name,
+            "away": db.get(Team, game.away_team_id).source_name,
+            "starts_at": game.starts_at.isoformat(),
+        })
+
+
+@router.get("/combo-legs/{link_id}/{outcome_id}")
+def combo_leg_status(request: Request, link_id: uuid.UUID, outcome_id: uuid.UUID):
+    with Session(request.app.state.engine) as db:
+        link = db.get(MarketLink, link_id)
+        outcome = db.get(SxOutcome, outcome_id)
+        if not link or not outcome or link.market_id != outcome.market_id or trading_blockers(db, link):
+            return auth.error(request, 409, "market_unavailable", "组合选项已过期或不可用")
+        return ok(request, {"accepting_orders": True})
 
 
 @router.get("/quick-parlay/games")

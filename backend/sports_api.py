@@ -44,6 +44,12 @@ FOOTBALL_COMPETITIONS: dict[str, str] = {
     'mls': 'MLS',
 }
 
+# UI keys are persisted in FootballDisplaySettings. SX leagues use numeric IDs.
+SX_FOOTBALL_IDS = {
+    'epl': '29', 'bundesliga': '244', 'serie_a': '1113', 'la_liga': '1114', 'ligue_1': '1112',
+    'ucl': '30', 'uel': '31', 'uecl': '1309', 'mls': '1115',
+}
+
 router = APIRouter(prefix='/api/v1')
 
 
@@ -194,6 +200,7 @@ def games(
     end: datetime | None = Query(None, alias='to'),
     status: str | None = None,
     watched: bool | None = None,
+    all_leagues: bool = False,
     limit: int = Query(30, ge=1, le=100),
     cursor: str | None = None,
 ):
@@ -225,12 +232,14 @@ def games(
     except (ValueError, TypeError):
         return auth.error(request, 422, 'VALIDATION_ERROR', '分页参数无效')
     with Session(request.app.state.engine) as db:
-        if sport == 'football':
+        league_filter = False
+        if sport == 'football' and not all_leagues:
             settings = db.get(FootballDisplaySettings, 1)
             if settings and settings.competition_ids is not None:
+                league_filter = True
                 options = football_competition_options()
                 league_ids = [
-                    ident
+                    SX_FOOTBALL_IDS[ident]
                     for selected in settings.competition_ids
                     if selected in options
                     for ident in options[selected][1]
@@ -291,6 +300,7 @@ def games(
             request,
             {
                 'items': result,
+                'league_filter': league_filter,
                 'next_cursor': cursor_encode([items[-1].starts_at.isoformat(), str(items[-1].id)]) if more else None,
             },
         )

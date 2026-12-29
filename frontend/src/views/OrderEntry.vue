@@ -9,7 +9,7 @@ import AppSidebar from '../components/AppSidebar.vue'
 import AppTopbar from '../components/AppTopbar.vue'
 
 const route = useRoute()
-const props = defineProps<{ selection?: { link: string; outcome: string; marketHash?: string } }>()
+const props = defineProps<{ selection?: { link: string; outcome: string; marketHash?: string; isOutcomeOne?: boolean } }>()
 const linkId = computed(() => props.selection?.link ?? String(route.params.link || ''))
 const outcomeId = computed(() => props.selection?.outcome ?? String(route.params.outcome || ''))
 
@@ -72,8 +72,9 @@ async function loadInitial() {
         })),
         version: snap.version,
       }
-      if (!decimalOdds.value && book.value.outcomeOne.length) {
-        decimalOdds.value = book.value.outcomeOne[0].decimalOdds
+      const side = props.selection?.isOutcomeOne === false ? book.value.outcomeTwo : book.value.outcomeOne
+      if (!decimalOdds.value && side.length) {
+        decimalOdds.value = side[0].decimalOdds
       }
       startWs()
     }

@@ -210,12 +210,14 @@ def discover_events(
     max_pages: int = 30,
     page_size: int = 100,
     only_main_line: bool = True,
+    event_id_filter: str | None = None,
 ) -> list[NormalizedEvent]:
     if sport not in SPORT_IDS:
         raise ValueError(f"unsupported sport: {sport}")
     sport_id = SPORT_IDS[sport]
     start_dt = (window_start or datetime.now(UTC)).astimezone(UTC)
     end_dt = start_dt + timedelta(hours=window_hours)
+    earliest = start_dt - timedelta(minutes=150 if sport == "football" else 180)
 
     grouped: dict[str, NormalizedEvent] = {}
     seen_hashes: set[str] = set()
@@ -229,6 +231,8 @@ def discover_events(
                 only_main_line=only_main_line,
                 page_size=page_size,
                 next_key=next_key,
+                event_id=event_id_filter,
+                game_time=None if event_id_filter else int(earliest.timestamp()),
             )
         except SxBetApiError:
             raise
@@ -239,11 +243,15 @@ def discover_events(
             if not isinstance(raw, dict):
                 continue
             event_id = str(raw.get("sportXeventId") or "").strip()
+            if event_id_filter and event_id != event_id_filter:
+                continue
+            if raw.get("sportId", sport_id) != sport_id:
+                continue
             game_time = raw.get("gameTime")
             if not event_id or not isinstance(game_time, (int, float)):
                 continue
             starts_at = datetime.fromtimestamp(int(game_time), tz=UTC)
-            if starts_at < start_dt - timedelta(hours=2) or starts_at > end_dt:
+            if starts_at < earliest or starts_at > end_dt:
                 continue
             home = str(raw.get("teamOneName") or "").strip()
             away = str(raw.get("teamTwoName") or "").strip()
@@ -295,6 +303,7 @@ def discover_event_for_game(
         window_hours=6,
         default_base_token=default_base_token,
         max_pages=10,
+        event_id_filter=source_event_id,
     )
     matches: list[tuple[NormalizedEvent, bool]] = []
     allow_short = sport == "football"

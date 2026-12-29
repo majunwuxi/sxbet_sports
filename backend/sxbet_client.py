@@ -172,8 +172,14 @@ class SxBetClient:
         only_main_line: bool = False,
         page_size: int = 50,
         next_key: str | None = None,
+        event_id: str | None = None,
+        game_time: int | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"pageSize": min(max(page_size, 1), 100)}
+        if event_id:
+            params["eventId"] = event_id
+        if game_time is not None:
+            params["gameTime"] = game_time
         if sport_ids:
             params["sportIds"] = ",".join(str(x) for x in sport_ids)
         if league_ids:

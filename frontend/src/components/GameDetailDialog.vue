@@ -59,7 +59,7 @@ const singleLoading = ref(false)
 const comboLoading = ref(false)
 
 const orderDialog = ref<HTMLDialogElement | null>(null)
-const orderSelection = ref<{ link: string; outcome: string; reference?: string; marketUrl?: string } | null>(null)
+const orderSelection = ref<{ link: string; outcome: string; marketHash: string; isOutcomeOne: boolean; reference?: string; marketUrl?: string } | null>(null)
 
 const teamDialog = ref<HTMLDialogElement | null>(null)
 const editor = ref<Team | null>(null)
@@ -76,6 +76,7 @@ const scoreLabel = (game: any) =>
   game.status === 'finished' ? '全场比分' : game.status === 'live' ? '当前比分' : '比分'
 
 const totalLine = (market: any) => {
+  if (market.line != null) return Number(market.line)
   const text = String(market.group || market.question || '')
   const match = text.match(/-?\d+(?:\.\d+)?/)
   return match ? Number.parseFloat(match[0]) : null
@@ -92,13 +93,15 @@ const marketGroups = computed(() => {
   const defs = [
     { type: 'moneyline', football: '全场胜平负', nba: '胜负' },
     { type: 'totals', football: '全场总进球大小', nba: '总分大小' },
+    { type: 'spreads', football: '亚洲让球', nba: '让分' },
+    ...(activeSport() === 'football' ? [{ type: 'dnb', football: '平局退款', nba: '' }] : []),
   ]
   return defs.map(def => ({
     ...def,
     label: activeSport() === 'football' ? def.football : def.nba,
     events: (liveData.value?.events || [])
       .map((event: any) => {
-        const markets = event.markets.filter((market: any) => market.type === def.type)
+        const markets = event.markets.filter((market: any) => (market.category === '1x2' ? 'moneyline' : market.category) === def.type)
         if (def.type === 'totals') markets.sort(compareTotals)
         return { ...event, markets }
       })
@@ -283,6 +286,8 @@ async function selectOutcome(event: any, market: any, outcome: any, index: strin
     message.value = ''
     orderSelection.value = {
       link: data.market_link_id,
+      marketHash: data.market_hash,
+      isOutcomeOne: data.is_outcome_one,
       outcome: data.outcome_id,
       reference: outcome.price == null ? undefined : String(outcome.price),
       marketUrl: 'https://sx.bet/',
@@ -588,7 +593,7 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
       <section class="market-panel" aria-label="SX Bet 市场信息">
         <div class="market-panel-heading">
           <div>
-            <p class="eyebrow">POLYMARKET</p>
+            <p class="eyebrow">SX BET</p>
             <h3>市场信息</h3>
           </div>
           <span v-if="liveData" class="market-time">{{ formatDateTime(liveData.observed_at) }} UTC+8 更新</span>
@@ -652,7 +657,7 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
                         "
                         @click="selectOutcome(event, market, outcome, index)"
                       >
-                        {{ outcome.label }} <b>{{ outcome.price === null ? '未知' : (Number(outcome.price) * 100).toFixed(1) + '%' }}</b>
+                        {{ outcome.label }} <b>{{ outcome.price == null ? '暂无报价' : (Number(outcome.price) * 100).toFixed(1) + '%' }}</b>
                       </button>
                       <button
                         type="button"

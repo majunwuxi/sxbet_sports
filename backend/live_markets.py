@@ -54,7 +54,10 @@ def fetch_live_markets(
         mkts = []
         for m in ev.markets:
             item: dict[str, Any] = {
+                "id": m.market_hash,
                 "market_hash": m.market_hash,
+                "closed": m.status != "ACTIVE",
+                "accepting_orders": m.status == "ACTIVE",
                 "type": m.market_type,
                 "category": m.category,
                 "line": str(m.line) if m.line is not None else None,
@@ -79,10 +82,15 @@ def fetch_live_markets(
                 except Exception:
                     item["outcome_one_book"] = []
                     item["outcome_two_book"] = []
+            for outcome in item["outcomes"]:
+                levels = item.get("outcome_one_book" if outcome["is_outcome_one"] else "outcome_two_book")
+                outcome["price"] = levels[0]["implied_prob"] if levels else None
             mkts.append(item)
         events_out.append(
             {
                 "id": ev.sport_x_event_id,
+                "title": f"{ev.home} vs {ev.away}",
+                "read_only": not source_id or ev.sport_x_event_id != source_id,
                 "sport": ev.sport,
                 "league_label": ev.league_label,
                 "starts_at": ev.starts_at.isoformat(),
