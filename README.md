@@ -26,8 +26,8 @@ SXBet Sports 是一个面向个人自托管的 **SX Bet (OBv3) 体育赛事（�
 uv sync --locked --group dev
 cd frontend && npm ci && cd ..
 
-# 2. 复制并填写环境变量
-cp .env.example .env
+# 2. 交互式生成并校验环境变量（推荐；私钥与 API Key 不回显，也可手动复制 .env.example）
+uv run --locked python -m backend.init_env --output .env
 
 # 3. 执行干净的 SX Bet 数据库迁移并初始化管理员
 uv run --locked alembic upgrade head

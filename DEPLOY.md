@@ -53,13 +53,13 @@ sudo env "PATH=$PATH" npm run build
 ```bash
 sudo -u postgres createuser --no-superuser --no-createrole --no-createdb --pwprompt sxbet
 sudo -u postgres createdb --owner=sxbet sxbet
-sudo install -d -m 0700 -o root -g root /etc/sxbet
-sudo install -m 0600 -o root -g root \
-  /opt/sxbet-src/sxbet_sports/.env.example /etc/sxbet/sxbet.env
-sudoedit /etc/sxbet/sxbet.env
+cd /opt/sxbet-src/sxbet_sports
+sudo /opt/sxbet-src/sxbet_sports/.venv/bin/python -m backend.init_env --output /etc/sxbet/sxbet.env
 ```
 
-在受限编辑器中至少配置：
+交互式工具会隐蔽读取数据库密码、SX Bet 私钥、`x-sx-api-key` 等敏感信息（不在终端回显、不进 shell 历史），自动推导 `signer_address`、URL 编码数据库密码、生成 48 字节 `SXBET_AUTH_SECRET`，并在写入前通过 `Settings` 完整校验（目录权限 `0700`、文件权限 `0600`）。如需手工编辑模板，也可复制 `.env.example` 后使用 `sudoedit /etc/sxbet/sxbet.env`。
+
+配置项说明（也可按需在交互式生成后用 `sudoedit /etc/sxbet/sxbet.env` 调整）：
 
 - `SXBET_ENVIRONMENT=production`。
 - `SXBET_DATABASE_URL=postgresql+psycopg://sxbet:<密码>@127.0.0.1:5432/sxbet`。密码若含 URL 保留字符，必须进行 URL 编码。
