@@ -173,6 +173,17 @@ class SxBetAdapter:
         except SxBetApiError as exc:
             raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
 
+    def request_parlay(self, base_token: str, legs: dict[str, bool]) -> tuple[str, int | None]:
+        cred = self._credential()
+        try:
+            return self.client.request_parlay(
+                self.wallet.signer_address, base_token, legs, cred.sx_api_key.get_secret_value()
+            )
+        except SxBetApiError as exc:
+            if exc.status_code in (401, 403):
+                raise TradingError("rfq_denied", "SX 未授权直接询价，请使用官网询价监听") from exc
+            raise TradingError(exc.code, "SX 直接询价失败，未提交订单", retry_after=exc.retry_after) from exc
+
     def get_orderbook(self, market_hash: str) -> dict[str, Any]:
         cred = self._credential()
         try:

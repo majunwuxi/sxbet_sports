@@ -19,12 +19,14 @@ const parlays = ref<any[]>([])
 const executionEnabled = ref(false)
 const message = ref('')
 const busy = ref(false)
+const quoting = ref('')
+const quoteError = ref<Record<string, string>>({})
 const signOut = useSignOut(message)
 
 const hashes = ref<Record<string,string>>({})
 const validHash = (v:string) => /^0x[0-9a-fA-F]{64}$/.test(v.trim())
 const validStake = computed(() => /^\d+(?:\.\d{1,6})?$/.test(stakeAmount.value.trim()) && Number(stakeAmount.value)>0)
-const canCreate = computed(() => !busy.value && !!wallet.value && validStake.value && legs.value.length>=2 && legs.value.length<=10)
+const canCreate = computed(() => !busy.value && !active.value && !!wallet.value && validStake.value && legs.value.length>=2 && legs.value.length<=10)
 const states:Record<string,string> = {requesting:'待询价',quoted:'已报价',executing:'提交中',confirmed:'已确认',expired:'已过期',failed:'失败',unknown:'待核实',rejected:'已拒绝'}
 function marketName(question:string) {
   const text = (question || '').split(/[:：]/).pop()?.trim() || ''
@@ -107,7 +109,8 @@ async function createDraft() {
       parlays.value.unshift(resp.parlay)
       hashes.value[resp.parlay.id] = resp.parlay.parlay_market_hash || ''
       clearDraft()
-      message.value = '记录已创建，尚未下单。请在下方开启监听，再到 SX Bet 发起询价。'
+      busy.value = false
+      await directQuote(resp.parlay.id)
     }
   } catch (e) {
     message.value = e instanceof Error ? e.message : '创建串关失败'
@@ -163,6 +166,29 @@ onActivated(startClock)
 onDeactivated(cleanup)
 onBeforeUnmount(cleanup)
 
+async function directQuote(id: string) {
+  if (busy.value) return
+  busy.value = true
+  quoting.value = id
+  message.value = '正在向 SX Bet 询价，尚未下单。'
+  quoteError.value[id] = ''
+  try {
+    const updated = await api('/parlays/' + encodeURIComponent(id) + '/rfq', {
+      method: 'POST', headers: csrfHeaders(),
+    })
+    hashes.value[id] = updated.parlay_market_hash
+    parlays.value = parlays.value.map(item => item.id === id ? updated : item)
+    message.value = '已获取报价，请在下方核对赔率及本金后确认。尚未下单。'
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : '获取报价失败'
+    quoteError.value[id] = reason
+    message.value = reason + '。记录已保留，尚未下单。'
+  } finally {
+    quoting.value = ''
+    busy.value = false
+  }
+}
+
 async function bindQuote(id: string, hash:string, ttl = 60) {
   if (active.value === id) ttl = Math.floor((deadline.value - Date.now()) / 1000)
   if (ttl <= 0) return
@@ -175,6 +201,7 @@ async function bindQuote(id: string, hash:string, ttl = 60) {
       headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
       body: JSON.stringify({ parlay_market_hash: hash.trim(), remaining_seconds: ttl }),
     })
+    quoteError.value[id] = ''
     if (active.value === id) resetFeed()
     hashes.value[id] = updated.parlay_market_hash
     parlays.value = parlays.value.map((item) => (item.id === id ? updated : item))
@@ -220,7 +247,7 @@ onMounted(() => {
       <AppTopbar breadcrumb="赛事与下单 / 串关交易" :username="session.username" @sign-out="signOut" />
       <header class="headline">
         <h1>串关交易</h1>
-        <span class="mode" :class="{live:executionEnabled}">{{ executionEnabled?'实盘已启用':'仅草稿模式' }}</span>
+        <span class="mode" :class="{live:executionEnabled}">{{ executionEnabled?'实盘已启用':'仅询价模式' }}</span>
         <a class="external" href="https://sx.bet/" target="_blank" rel="noopener noreferrer">前往 SX Bet 询价 ↗</a>
       </header>
       <p v-if="message" role="status" class="notice">{{ message }}</p>
@@ -274,8 +301,8 @@ onMounted(() => {
               <button v-for="amount in [1,5,10,20]" :key="amount" :disabled="busy" :aria-pressed="Number(stakeAmount)===amount" @click="stakeAmount=String(amount)">{{ amount }}</button>
             </div>
             <small v-if="!validStake" class="error">请输入正数，最多 6 位小数。</small>
-            <button class="action" :disabled="!canCreate" @click="createDraft">{{ busy?'处理中…':'创建串关记录' }}</button>
-            <small class="hint">{{ legs.length < 2 ? '至少选择 2 个不同盘口' : '创建记录不会下单。返还按单项赔率估算，以实际报价为准。' }}</small>
+            <button class="action" :disabled="!canCreate" @click="createDraft">{{ busy?'处理中…':'创建并获取报价' }}</button>
+            <small class="hint">{{ legs.length < 2 ? '至少选择 2 个不同盘口' : '询价不会下单。返还按单项赔率估算，以实际报价为准。' }}</small>
           </div>
         </section>
       </div>
@@ -316,10 +343,14 @@ onMounted(() => {
               </div>
             </template>
             <template v-else>
-              <button class="outline" :disabled="busy || !!active" @click="startFeed(item)">开启询价监听</button>
+              <p v-if="quoteError[item.id]" role="alert" class="error">{{ quoteError[item.id] }}</p>
+              <button class="outline" :disabled="busy || !!active" @click="directQuote(item.id)">
+                {{ quoting === item.id ? '询价中…' : item.quoted_percentage_odds && seconds(Date.parse(item.quote_expires_at)) ? '刷新报价' : '直接获取报价' }}
+              </button>
+              <button class="quiet" :disabled="busy || !!active" @click="startFeed(item)">开启询价监听</button>
               <template v-if="item.quoted_percentage_odds">
                 <span>本地有效期 {{ seconds(Date.parse(item.quote_expires_at)) }} 秒</span>
-                <button class="action" :disabled="busy || !executionEnabled || !seconds(Date.parse(item.quote_expires_at))" @click="executeParlay(item)">确认提交串关</button>
+                <button class="action" :disabled="busy || !!quoteError[item.id] || !executionEnabled || !seconds(Date.parse(item.quote_expires_at))" @click="executeParlay(item)">确认提交串关</button>
               </template>
               <details>
                 <summary>手动获取报价</summary>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from typing import Any
@@ -193,6 +194,25 @@ class SxBetClient:
         body = self._request("GET", "/markets/active", params=params)
         data = body.get("data")
         return data if isinstance(data, dict) else {}
+
+    def request_parlay(
+        self, requestor: str, base_token: str, legs: dict[str, bool], api_key: str,
+    ) -> tuple[str, int | None]:
+        """Website RFQ contract. Never retry a POST or copy browser credentials."""
+        payload = {
+            "requestor": requestor,
+            "baseToken": base_token,
+            "chainVersion": "SXR",
+            "legs": [{"marketHash": key, "bettingOutcomeOne": side} for key, side in legs.items()],
+        }
+        body = self._request("POST", "/markets/parlay", json_body=payload, api_key=api_key, timeout=5)
+        data = body.get("data", body)
+        if not isinstance(data, dict) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", str(data.get("marketHash"))):
+            raise SxBetApiError("sx_invalid_response", "SX 未返回有效的串关市场哈希")
+        expiry = data.get("expiry")
+        if expiry is not None and (type(expiry) is not int or not 10**12 <= expiry < 10**13):
+            raise SxBetApiError("sx_invalid_response", "SX 返回的串关到期时间无效")
+        return data["marketHash"].lower(), expiry
 
     def find_market(self, market_hash: str) -> dict[str, Any]:
         rows = self._request("GET", "/markets/find", params={"marketHashes": market_hash.lower()}).get("data")

@@ -44,6 +44,10 @@ try {
         if(url.pathname.endsWith('/parlays')) {
           assert.equal(req.postDataJSON().legs.length,2)
           data={parlay:record}
+        } else if(url.pathname.endsWith('/rfq')) {
+          if(width===390) return route.fulfill({status:400,json:{error:{message:'SX 未授权直接询价'}}})
+          data={...record,parlay_market_hash:marketHash,quote_expires_at:new Date(Date.now()+30000).toISOString(),
+            state:'quoted',quoted_percentage_odds:'100',quoted_decimal_odds:'1.78',expected_payout:'8.9'}
         } else if(url.pathname.endsWith('/quote')) {
           assert.equal(req.postDataJSON().parlay_market_hash,marketHash)
           assert.ok(req.postDataJSON().remaining_seconds<=55)
@@ -61,11 +65,19 @@ try {
     assert.equal(await page.locator('.odds').count(),2)
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
     if(process.env.PARLAY_PREVIEW)await page.screenshot({path:process.env.PARLAY_PREVIEW+width+'.png',fullPage:true})
-    const create=page.getByRole('button',{name:'创建串关记录'})
+    const create=page.getByRole('button',{name:'创建并获取报价'})
     await page.locator('.amount input').fill('0')
     assert.ok(await create.isDisabled())
     await page.locator('.presets button').nth(1).click()
     await create.click()
+    if(width!==390) {
+      await page.getByRole('button',{name:'确认提交串关'}).waitFor()
+      assert.equal(writes,2)
+      await context.close()
+      console.log('Direct quote OK',width)
+      continue
+    }
+    await page.getByRole('alert').filter({hasText:'SX 未授权直接询价'}).waitFor()
     await page.routeWebSocket('wss://mock.invalid/ws',ws=>ws.onMessage(raw=>{
       const msg=JSON.parse(raw.toString())
       if(msg.connect) return ws.send(JSON.stringify({id:1,connect:{}}))
@@ -81,10 +93,10 @@ try {
     }))
     await page.getByRole('button',{name:'开启询价监听'}).click()
     await page.getByText('发现相同组合',{exact:false}).waitFor()
-    assert.equal(writes,1)
+    assert.equal(writes,2)
     await page.getByRole('button',{name:'确认匹配并获取报价'}).click()
     await page.getByRole('button',{name:'确认提交串关'}).waitFor()
-    assert.equal(writes,2)
+    assert.equal(writes,3)
     console.log('Parlay UI OK',width)
     await context.close()
   }

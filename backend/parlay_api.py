@@ -13,7 +13,13 @@ from . import auth
 from .email_notifications import notify_parlay_order_async
 from .exchange_adapter import TradingError
 from .models import ParlayRequest
-from .parlay_service import bind_and_quote_parlay, create_parlay_draft, execute_parlay, parlay_data
+from .parlay_service import (
+    bind_and_quote_parlay,
+    create_parlay_draft,
+    execute_parlay,
+    parlay_data,
+    request_parlay_quote,
+)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -88,6 +94,14 @@ def create_parlay(request: Request, body: CreateParlayBody):
         row = db.get(ParlayRequest, parlay_id)
         data = parlay_data(db, row)
     return ok(request, {"parlay": data, "created": created})
+
+
+@router.post("/parlays/{parlay_id}/rfq")
+def request_quote(request: Request, parlay_id: uuid.UUID):
+    try:
+        return ok(request, request_parlay_quote(request.app.state.engine, request.app.state.settings, parlay_id))
+    except TradingError as exc:
+        return auth.error(request, 404 if exc.code == "not_found" else 400, exc.code, exc.message, exc.retry_after)
 
 
 @router.post("/parlays/{parlay_id}/quote")

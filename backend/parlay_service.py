@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 
 from sqlalchemy import select
@@ -140,6 +141,47 @@ def create_parlay_draft(engine, settings: Settings, body, request_id: uuid.UUID)
         return parlay_id, True
 
 
+def request_parlay_quote(engine, settings, parlay_id, adapter_cls=SxBetAdapter) -> dict:
+    # Serialize creation per ticket. Persist the hash before polling for liquidity.
+    with Session(engine) as db, db.begin():
+        ticket = db.scalar(select(ParlayRequest).where(ParlayRequest.id == parlay_id).with_for_update())
+        if not ticket:
+            raise TradingError("not_found", "串关记录不存在")
+        if ticket.state not in ("requesting", "quoted"):
+            raise TradingError("parlay_invalid_state", "已提交的串关不能重新询价")
+        wallet = wallet_for(settings, ticket.wallet_id)
+        if ticket.wallet_address.lower() != wallet.wallet_address.lower():
+            raise TradingError("wallet_mismatch", "串关钱包地址已变化")
+        now = db_now(db)
+        mhash = ticket.parlay_market_hash
+        if not mhash or not ticket.quote_expires_at or ticket.quote_expires_at <= now:
+            rows = list(db.scalars(select(ParlayLeg).where(ParlayLeg.parlay_id == parlay_id)))
+            legs = {row.market_hash.lower(): row.is_outcome_one for row in rows}
+            if len(rows) != len(legs) or not 2 <= len(legs) <= 10:
+                raise TradingError("invalid_legs", "串关需要 2 到 10 个不同盘口")
+            mhash, expiry_ms = adapter_cls(settings, wallet).request_parlay(ticket.base_token, legs)
+            deadline = now + timedelta(seconds=PARLAY_TTL_SECONDS)
+            if expiry_ms is not None:
+                deadline = min(deadline, datetime.fromtimestamp(expiry_ms / 1000, UTC))
+            if deadline <= db_now(db) or mhash == ticket.parlay_market_hash:
+                raise TradingError("parlay_expired", "SX 返回的串关市场已过期")
+            ticket.parlay_market_hash = mhash
+            ticket.quote_expires_at = deadline
+            ticket.state = "requesting"
+            ticket.quoted_percentage_odds = ticket.quoted_decimal_odds = ticket.expected_payout = None
+            ticket.updated_at = now
+            db.add(ParlayEvent(id=uuid.uuid4(), parlay_id=parlay_id, state="requesting", code="rfq_created"))
+
+    for attempt in range(5):
+        try:
+            return bind_and_quote_parlay(engine, settings, parlay_id, mhash, adapter_cls, require_bound=True)
+        except TradingError as exc:
+            if exc.code not in ("sx_market_missing", "parlay_no_quote") or attempt == 4:
+                raise
+            time.sleep(0.5)
+    raise AssertionError("unreachable")
+
+
 def _verify_market(adapter, mhash: str, legs: dict[str, bool]) -> None:
     from .sxbet_client import SxBetApiError
     try:
@@ -163,7 +205,7 @@ def bind_and_quote_parlay(
     parlay_id: uuid.UUID,
     parlay_market_hash: str,
     adapter_cls=SxBetAdapter,
-    *, remaining_seconds: int = PARLAY_TTL_SECONDS,
+    *, remaining_seconds: int = PARLAY_TTL_SECONDS, require_bound: bool = False,
 ) -> dict:
     """Bind an SX Bet temporary parlay marketHash and fetch live OBv3 quote."""
     mhash = parlay_market_hash.lower()
@@ -173,7 +215,13 @@ def bind_and_quote_parlay(
             raise TradingError("not_found", "串关记录不存在")
         wallet = wallet_for(settings, parlay.wallet_id)
         stake = parlay.stake_amount
-        expires = db_now(db) + timedelta(seconds=min(remaining_seconds, PARLAY_TTL_SECONDS))
+        started = db_now(db)
+        original_hash = parlay.parlay_market_hash
+        if require_bound and original_hash != mhash:
+            raise TradingError("quote_changed", "串关市场已更新，请刷新记录")
+        if original_hash == mhash and parlay.quote_expires_at and parlay.quote_expires_at <= started:
+            raise TradingError("parlay_expired", "串关市场已过期，请重新询价")
+        expires = started + timedelta(seconds=min(remaining_seconds, PARLAY_TTL_SECONDS))
         legs = {leg.market_hash.lower(): leg.is_outcome_one for leg in db.scalars(
             select(ParlayLeg).where(ParlayLeg.parlay_id == parlay_id)
         )}
@@ -197,6 +245,8 @@ def bind_and_quote_parlay(
         now = db_now(db)
         if parlay.state not in ("requesting", "quoted"):
             raise TradingError("parlay_invalid_state", "已提交的串关不能重新绑定报价")
+        if parlay.parlay_market_hash != original_hash:
+            raise TradingError("quote_changed", "串关市场已更新，请刷新记录")
         if parlay.parlay_market_hash != mhash or not parlay.quote_expires_at:
             parlay.quote_expires_at = expires
         else:
