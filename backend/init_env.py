@@ -29,7 +29,7 @@ _MAINNET_CHAIN_ID = 4162
 _MAINNET_USDC = "0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b"
 _TESTNET_API = "https://api.toronto.sx.bet"
 _TESTNET_WS = "wss://realtime.toronto.sx.bet/connection/websocket"
-_TESTNET_CHAIN_ID = 647
+_TESTNET_CHAIN_ID = 79479957
 
 
 def _prompt_text(label: str, default: str | None = None, *, required: bool = False) -> str:
@@ -229,7 +229,7 @@ def collect_interactive_env() -> dict[str, str]:
     use_testnet = _prompt_bool("是否使用 SX Bet 测试网 (Toronto)？回车默认主网", default=False)
     if use_testnet:
         api_url, ws_url, chain_id = _TESTNET_API, _TESTNET_WS, _TESTNET_CHAIN_ID
-        base_token = _prompt_text("测试网结算代币地址 (baseToken)", default=_MAINNET_USDC, required=True).lower()
+        base_token = _prompt_text("测试网结算代币地址 (baseToken)", default="0x1BC6326EA6aF2aB8E4b6Bc83418044B1923b2956", required=True).lower()
     else:
         api_url, ws_url, chain_id, base_token = _MAINNET_API, _MAINNET_WS, _MAINNET_CHAIN_ID, _MAINNET_USDC
 

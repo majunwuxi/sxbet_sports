@@ -106,7 +106,7 @@ def single_pnl(
         if not filled or filled <= 0:
             return _not_applicable(f'订单状态为 {state} 且无成交，不计盈亏', currency)
 
-    confirmed_fills = [f for f in (fills or []) if str(f.get('status', '')).upper() in ('CONFIRMED', 'FILLED', 'SETTLED')]
+    confirmed_fills = [f for f in (fills or []) if str(f.get('status', '')).upper() in ('CONFIRMED', 'FILLED', 'LOCKED', 'SETTLED')]
     fill_stake = Decimal(0)
     fill_payout = Decimal(0)
     has_valid_fills = False
@@ -125,6 +125,8 @@ def single_pnl(
                 fill_payout += pay if pay is not None else (s / p)
         has_valid_fills = valid and fill_stake > 0
 
+    if not has_valid_fills and state in ("pending", "submitting", "unknown", "partially_filled"):
+        return _pending("等待 SX 确认成交及资金锁定", currency)
     if has_valid_fills:
         cost = fill_stake
         gross_win_payout = fill_payout

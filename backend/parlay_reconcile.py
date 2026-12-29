@@ -12,8 +12,10 @@ from sqlalchemy.orm import Session
 from .config import Settings
 from .exchange_adapter import SxBetAdapter
 from .models import ParlayEvent, ParlayFill, ParlayRequest
-from .risk_limits import release_buy_budget
+from .risk_limits import adjust_buy_budget, release_buy_budget
 from .scheduler import db_now
+from .sxbet_signing import base_units_to_decimal, prob_to_percentage_odds
+from .trade_reconcile import execution_amounts
 from .trading import wallet_for
 
 
@@ -29,22 +31,14 @@ def fetch_parlay(engine, parlay_id: uuid.UUID, settings: Settings, adapter_cls=S
         ext_id = parlay.external_order_id
 
     adapter = adapter_cls(settings, wallet)
-    orders = adapter.fetch_orders(market_hashes=[mhash])
-    matched = None
-    for row in orders:
-        rid = str(row.get("orderId") or row.get("id") or "")
-        cid = str(row.get("clientOrderId") or "")
-        if (ext_id and rid == ext_id) or cid == str(parlay_id):
-            matched = row
-            break
-    return {"order": matched}
+    return adapter.fetch_execution(ext_id, str(parlay_id), mhash)
 
 
 def apply_parlay_reconcile(db: Session, parlay_id: uuid.UUID, payload: dict) -> tuple[bool, timedelta | None]:
     if payload.get("terminal"):
         return True, None
     parlay = db.scalar(select(ParlayRequest).where(ParlayRequest.id == parlay_id).with_for_update())
-    if not parlay:
+    if not parlay or parlay.state in ("confirmed", "failed", "expired", "rejected"):
         return True, None
     order = payload.get("order")
     if not isinstance(order, dict):
@@ -52,31 +46,37 @@ def apply_parlay_reconcile(db: Session, parlay_id: uuid.UUID, payload: dict) -> 
     now = db_now(db)
     status = str(order.get("status") or "").upper()
     reason = str(order.get("inactiveReason") or "").upper()
-    if status == "INACTIVE":
-        if reason == "FILLED":
-            parlay.state = "confirmed"
-            existing = db.scalar(select(ParlayFill).where(ParlayFill.parlay_id == parlay.id))
-            if not existing:
-                db.add(
-                    ParlayFill(
-                        id=uuid.uuid4(),
-                        parlay_id=parlay.id,
-                        stake=parlay.stake_amount,
-                        percentage_odds=parlay.quoted_percentage_odds or Decimal("50000000000000000000"),
-                        decimal_odds=parlay.quoted_decimal_odds or Decimal("2"),
-                        expected_payout=parlay.expected_payout or parlay.stake_amount * Decimal("2"),
-                        state="confirmed",
-                        observed_at=now,
-                        confirmed_at=now,
-                    )
+    if status != "INACTIVE":
+        return False, timedelta(seconds=15)
+    parlay.external_order_id = order["id"]
+    fills = payload.get("fills") or []
+    decimals = parlay.base_token_decimals
+    stake = execution_amounts(order, fills, decimals, parlay.stake_amount)
+    if stake is None:
+        return False, timedelta(seconds=15)
+    if stake:
+        payout = sum(base_units_to_decimal(f["returnAmount"], decimals) for f in fills if f["status"] != "FAILED")
+        if payout <= stake:
+            raise ValueError("Invalid SX parlay return")
+        parlay.state = "confirmed"
+        adjust_buy_budget(db, parlay.id, stake)
+        if not db.scalar(select(ParlayFill).where(ParlayFill.parlay_id == parlay.id)):
+            db.add(
+                ParlayFill(
+                    id=uuid.uuid4(),
+                    parlay_id=parlay.id,
+                    stake=stake,
+                    percentage_odds=Decimal(prob_to_percentage_odds(stake / payout)),
+                    decimal_odds=payout / stake,
+                    expected_payout=payout,
+                    state="confirmed",
+                    observed_at=now,
+                    confirmed_at=now,
                 )
-        elif reason == "EXPIRED":
-            parlay.state = "expired"
-            release_buy_budget(db, parlay.id)
-        else:
-            parlay.state = "failed"
-            release_buy_budget(db, parlay.id)
-        parlay.updated_at = now
-        db.add(ParlayEvent(id=uuid.uuid4(), parlay_id=parlay.id, state=parlay.state, code=reason or "reconciled"))
-        return True, None
-    return False, timedelta(seconds=60)
+            )
+    else:
+        parlay.state = "expired" if reason == "EXPIRED" else "failed"
+        release_buy_budget(db, parlay.id)
+    parlay.updated_at = now
+    db.add(ParlayEvent(id=uuid.uuid4(), parlay_id=parlay.id, state=parlay.state, code=reason[:80] or "reconciled"))
+    return True, None

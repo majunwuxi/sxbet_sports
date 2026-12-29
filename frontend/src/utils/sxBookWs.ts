@@ -21,14 +21,18 @@ function toLevel(item: unknown): SxBookLevel | null {
   const rec = item as Record<string, unknown>
   const percentageOdds = String(rec.percentageOdds ?? rec.percentage_odds ?? '')
   const size = String(rec.size ?? rec.totalBetSize ?? '')
-  if (!percentageOdds || !size) return null
-  const raw = Number(percentageOdds) / 1e20
-  if (!Number.isFinite(raw) || raw <= 0 || raw >= 1) return null
+  if (!/^\d{1,20}$/.test(percentageOdds) || !/^\d{1,78}$/.test(size)) return null
+  const maker = BigInt(percentageOdds)
+  const taker = 10n ** 20n - maker
+  if (maker <= 0n || taker <= 0n) return null
+  const stake = BigInt(size) * taker / maker
+  if (!stake) return null
+  const raw = Number(taker) / 1e20
   return {
-    percentageOdds,
+    percentageOdds: String(taker),
     impliedProb: raw.toFixed(6),
     decimalOdds: (1 / raw).toFixed(4),
-    size,
+    size: String(stake),
   }
 }
 
@@ -63,6 +67,7 @@ export function subscribeSxBook(
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectAttempts = 0
   let pending: SxBookSnapshotPatch | null = null
+  let latestVersion = ''
   let lastEmit = 0
   const channel = `orderbook_v3:${marketHash.toLowerCase()}`
 
@@ -173,11 +178,19 @@ export function subscribeSxBook(
         const push = msg.push as Record<string, unknown> | undefined
         const pub = push?.pub as Record<string, unknown> | undefined
         const data = pub?.data as Record<string, unknown> | undefined
-        if (data && (Array.isArray(data.outcomeOne) || Array.isArray(data.outcomeTwo))) {
+        if (msg.error) {
+          socket.close()
+          return
+        }
+        if (data && Array.isArray(data.outcomeOne) && Array.isArray(data.outcomeTwo)) {
+          if (push?.channel && push.channel !== channel) continue
+          if (data.marketHash && String(data.marketHash).toLowerCase() !== marketHash.toLowerCase()) continue
+          if (typeof data.version !== 'string' || data.version <= latestVersion) continue
+          latestVersion = data.version
           scheduleEmit({
-            outcomeOne: normalizeSide(data.outcomeOne),
-            outcomeTwo: normalizeSide(data.outcomeTwo),
-            version: data.version !== undefined ? String(data.version) : undefined,
+            outcomeOne: normalizeSide(data.outcomeTwo),
+            outcomeTwo: normalizeSide(data.outcomeOne),
+            version: latestVersion,
           })
         }
       }

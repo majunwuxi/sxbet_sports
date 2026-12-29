@@ -159,7 +159,7 @@ def resolve_link(db: Session, market_link_id: uuid.UUID, outcome_id: uuid.UUID):
     if not link or not outcome or link.market_id != outcome.market_id:
         raise TradingError("mapping_invalid", "市场映射或选项不存在")
     market = db.get(SxMarket, link.market_id)
-    if not market or market.status != "ACTIVE":
+    if not market or market.status != "ACTIVE" or market.market_type == 88:
         raise TradingError("market_unavailable", "市场当前不可接单")
     if not valid_link(db, link):
         raise TradingError("mapping_invalid", "赛事映射未确认或已过期，请先刷新市场")
@@ -186,6 +186,9 @@ def prepare(engine, settings: Settings, body, adapter_cls=SxBetAdapter) -> dict:
         {
             "fingerprint": fingerprint(data),
             "book_version": inspection.book_version,
+            "expiry_seconds": data["expiry_seconds"],
+            "market_hash": market_hash,
+            "is_outcome_one": outcome.is_outcome_one,
             "expires_at": int((now + timedelta(seconds=PREVIEW_SECONDS)).timestamp()),
         },
     )
@@ -285,6 +288,7 @@ def execute(engine, settings: Settings, body, request_id: uuid.UUID, adapter_cls
         now = db_now(db)
         if token and (
             token.get("fingerprint") != fp
+            or token.get("expiry_seconds") != expiry_seconds
             or type(token.get("expires_at")) is not int
             or token["expires_at"] <= int(now.timestamp())
         ):
@@ -293,6 +297,8 @@ def execute(engine, settings: Settings, body, request_id: uuid.UUID, adapter_cls
         market_hash = market.market_hash
         base_token = market.base_token
         is_outcome_one = outcome.is_outcome_one
+        if token and (token.get("market_hash") != market_hash or token.get("is_outcome_one") != is_outcome_one):
+            raise TradingError("preview_stale", "盘口或投注方向已变化，请重新预览")
 
     inspection = adapter.inspect_order(market_hash, base_token, stake, pct, data["time_in_force"])
     expiry = int(time.time()) + expiry_seconds
@@ -306,7 +312,9 @@ def execute(engine, settings: Settings, body, request_id: uuid.UUID, adapter_cls
                 return existing.id, False
             tx.scalar(select(Game).where(Game.id == link.game_id).with_for_update())
             tx.scalar(select(SxMarket).where(SxMarket.id == link.market_id).with_for_update())
-            verified, _, _ = resolve_link(tx, body.market_link_id, body.outcome_id)
+            verified, current, side = resolve_link(tx, body.market_link_id, body.outcome_id)
+            if (current.market_hash, current.base_token, side.is_outcome_one) != (market_hash, base_token, is_outcome_one):
+                raise TradingError("mapping_changed", "盘口或方向已变化，请重新预览")
             now = db_now(tx)
             intent_id = uuid.uuid4()
             reserve_buy_budget(tx, settings, body.wallet_id, intent_id, stake, inspection.balance)
@@ -379,16 +387,31 @@ def execute(engine, settings: Settings, body, request_id: uuid.UUID, adapter_cls
         time_in_force=data["time_in_force"],
         client_order_id=str(intent_id),
     )
+    # A matching outcome is not proof of escrow. Keep the reconcile job active.
     save_result(
         engine,
         intent_id,
-        result.state,
+        "pending" if result.state == "filled" else result.state,
         code=result.error_code,
         order_id=result.external_order_id,
         filled_stake=result.filled_stake,
         salt=used_salt,
     )
     return intent_id, True
+
+
+def parse_cancel(response: dict, ext_id: str) -> str:
+    data = response.get("data") if isinstance(response.get("data"), dict) else {}
+
+    def contains(field):
+        rows = data.get(field)
+        return isinstance(rows, list) and any(isinstance(item, dict) and item.get("orderId") == ext_id for item in rows)
+
+    if contains("notCancelled"):
+        raise TradingError("sx_cancel_declined", "SX 未撤销该订单，请核对成交状态")
+    if not (contains("cancelled") or contains("unconfirmed")):
+        raise TradingError("sx_cancel_unknown", "未收到对应的撤单回执，请核对订单状态")
+    return "cancel_confirmed" if contains("cancelled") else "cancel_requested"
 
 
 def cancel_intent(engine, settings: Settings, intent_id: uuid.UUID, adapter_cls=SxBetAdapter) -> dict:
@@ -404,14 +427,15 @@ def cancel_intent(engine, settings: Settings, intent_id: uuid.UUID, adapter_cls=
         ext_id = intent.external_order_id
 
     adapter = adapter_cls(settings, wallet)
-    adapter.cancel_order(ext_id)
+    response = adapter.cancel_order(ext_id)
+    cancel_state = parse_cancel(response, ext_id)
     with Session(engine) as db, db.begin():
         intent = db.scalar(select(TradeIntent).where(TradeIntent.id == intent_id).with_for_update())
         if intent and intent.state in ("pending", "partially_filled"):
-            intent.cancel_state = "cancel_requested"
+            intent.cancel_state = cancel_state
             intent.updated_at = db_now(db)
-            db.add(TradeStateEvent(id=uuid.uuid4(), intent_id=intent.id, state=intent.state, code="cancel_requested"))
-    return {"id": str(intent_id), "cancel_state": "cancel_requested"}
+            db.add(TradeStateEvent(id=uuid.uuid4(), intent_id=intent.id, state=intent.state, code=cancel_state))
+    return {"id": str(intent_id), "cancel_state": cancel_state}
 
 
 def prefetch_intents(db: Session, intents) -> dict:

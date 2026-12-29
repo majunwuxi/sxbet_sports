@@ -120,6 +120,11 @@ def test_adapter_sign_submit_and_cancel():
                     "chainId": 4162,
                     "verifyingContract": "0x890482680C3a0116aBB003B17e7D694D13a6c1eB",
                 },
+                "activeAsset": {
+                    "baseToken": "0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b",
+                    "escrowAddress": "0x890482680C3a0116aBB003B17e7D694D13a6c1eB",
+                    "decimals": 6,
+                },
                 "oddsLadderStepSize": 125,
             }
 
@@ -127,7 +132,8 @@ def test_adapter_sign_submit_and_cancel():
             calls["post_api_key"] = api_key
             calls["orders"] = orders
             calls["wait"] = wait_for_outcome
-            return {"data": [{"orderId": "ord-123", "status": "FILLED", "filledSize": "10000000"}]}
+            return {"data": {"orders": [{"orderId": "ord-123", "status": "SUBMITTED",
+                                        "outcome": {"state": "FULLY_FILLED", "fillAmount": "10000000"}}]}}
 
         def delete_orders_v3(self, api_key, order_ids):
             calls["cancel_api_key"] = api_key
@@ -146,6 +152,9 @@ def test_adapter_sign_submit_and_cancel():
         time_in_force="IOC",
         client_order_id=str(uuid.uuid4()),
     )
+    sent = calls["orders"][0]
+    assert sent["salt"] == f"0x{salt:064x}"
+    assert sent["orderSignature"].startswith("0x") and "order" not in sent
     assert salt > 0
     assert res.ok is True
     assert res.state == "filled"

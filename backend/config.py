@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
+SX_NETWORKS = {
+    4162: ("sx.bet", "0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b"),
+    79479957: ("toronto.sx.bet", "0x1bc6326ea6af2ab8e4b6bc83418044b1923b2956"),
+}
+
 
 class WalletConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -75,6 +80,19 @@ class Settings(BaseSettings):
         addresses = [wallet.wallet_address for wallet in self.wallets]
         if len(addresses) != len(set(addresses)):
             raise ValueError("duplicate wallet address")
+        return self
+
+    @model_validator(mode="after")
+    def validate_production_sx(self):
+        if self.environment == "production":
+            host, token = SX_NETWORKS.get(self.sx_chain_id, ("", ""))
+            if (
+                not host
+                or self.sx_api_base_url != f"https://api.{host}"
+                or self.sx_ws_url != f"wss://realtime.{host}/connection/websocket"
+                or self.sx_default_base_token != token
+            ):
+                raise ValueError("SX production API, WebSocket, chain ID and USDC must match one official network")
         return self
 
     def get_api_football_keys(self) -> list[str]:

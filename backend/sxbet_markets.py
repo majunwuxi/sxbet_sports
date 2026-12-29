@@ -24,7 +24,7 @@ MARKET_CATEGORY_BY_TYPE: dict[int, str] = {
     3: "spreads",
     28: "totals",
     52: "dnb",
-    88: "moneyline",
+    # Type 88 is qualification, not the match winner.
     226: "moneyline",
     342: "spreads",
 }

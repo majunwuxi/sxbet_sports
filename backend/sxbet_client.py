@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -100,7 +101,9 @@ class SxBetClient:
             raise SxBetApiError("sx_network_error", "无法连接 SX Bet 接口") from exc
 
         if response.status_code == 429:
-            raise SxBetApiError("sx_rate_limited", "SX Bet 接口限频，请稍后重试", status_code=429, retry_after=_retry_after(response))
+            raise SxBetApiError(
+                "sx_rate_limited", "SX Bet 接口限频，请稍后重试", status_code=429, retry_after=_retry_after(response)
+            )
         if response.status_code in (401, 403):
             detail = ""
             try:
@@ -117,7 +120,9 @@ class SxBetClient:
                 msg = f"{msg}: {detail}"
             raise SxBetApiError("sx_unauthorized", msg, status_code=response.status_code)
         if response.status_code >= 500:
-            raise SxBetApiError("sx_server_error", f"SX Bet 服务异常 ({response.status_code})", status_code=response.status_code)
+            raise SxBetApiError(
+                "sx_server_error", f"SX Bet 服务异常 ({response.status_code})", status_code=response.status_code
+            )
 
         try:
             body = response.json()
@@ -135,6 +140,8 @@ class SxBetClient:
             )
         if not isinstance(body, dict):
             raise SxBetApiError("sx_invalid_response", "SX Bet 响应格式无效", status_code=response.status_code)
+        if body.get("status") == "failure":
+            raise SxBetApiError("sx_failure", str(body.get("message") or "SX Bet request failed"))
         return body
 
     def get_metadata_obv3(self, *, fresh: bool = False) -> dict[str, Any]:
@@ -170,7 +177,9 @@ class SxBetClient:
         if sport_ids:
             params["sportIds"] = ",".join(str(x) for x in sport_ids)
         if league_ids:
-            params["leagueId"] = ",".join(str(x) for x in league_ids)
+            if len(league_ids) != 1:
+                raise ValueError("SX supports one leagueId per request")
+            params["leagueId"] = str(league_ids[0])
         if only_main_line:
             params["onlyMainLine"] = "true"
         if next_key:
@@ -178,6 +187,13 @@ class SxBetClient:
         body = self._request("GET", "/markets/active", params=params)
         data = body.get("data")
         return data if isinstance(data, dict) else {}
+
+    def find_market(self, market_hash: str) -> dict[str, Any]:
+        rows = self._request("GET", "/markets/find", params={"marketHashes": market_hash.lower()}).get("data")
+        for row in rows or []:
+            if str(row.get("marketHash")).lower() == market_hash.lower() and row.get("status") == "ACTIVE":
+                return row
+        raise SxBetApiError("sx_market_missing", "SX market unavailable")
 
     def get_orderbook_snapshot(
         self,
@@ -208,60 +224,66 @@ class SxBetClient:
         payload = {"waitForOutcome": bool(wait_for_outcome), "orders": orders}
         return self._request("POST", "/orders-v3", json_body=payload, api_key=api_key, timeout=25.0)
 
-    def get_orders_v3(
-        self,
-        api_key: str,
-        *,
-        market_hashes: list[str] | None = None,
-        status: str | None = None,
-    ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {}
-        if market_hashes:
-            params["marketHashes"] = ",".join(h.lower() for h in market_hashes)
-        if status:
-            params["status"] = status
-        body = self._request("GET", "/orders-v3", params=params, api_key=api_key)
-        data = body.get("data")
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict) and isinstance(data.get("orders"), list):
-            return data["orders"]
-        return []
+    def _pages(self, path: str, key: str, field: str, **params: str) -> list[dict[str, Any]]:
+        rows = []
+        seen = set()
+        while True:
+            data = self._request("GET", path, params=dict(params), api_key=key).get("data")
+            page = data.get(field) if isinstance(data, dict) else None
+            if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                raise SxBetApiError("sx_invalid_response", f"Invalid {field} response")
+            rows.extend(page)
+            cursor = data.get("nextKey")
+            if not cursor:
+                return rows
+            if not isinstance(cursor, str) or cursor in seen or len(seen) >= 1000:
+                raise SxBetApiError("sx_bad_cursor", "Invalid SX pagination cursor")
+            seen.add(cursor)
+            params["nextKey"] = cursor
+
+    def get_orders_v3(self, api_key: str, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]:
+        if not market_hashes:
+            return self._pages("/orders-v3", api_key, "orders")
+        return [
+            row
+            for h in dict.fromkeys(market_hashes)
+            for row in self._pages("/orders-v3", api_key, "orders", marketHash=h.lower())
+        ]
+
+    def get_order(self, api_key: str, order_id: str | None, client_id: str) -> dict[str, Any] | None:
+        path = "/orders-v3/" + (quote(order_id, safe="") if order_id else "client/" + quote(client_id, safe=""))
+        try:
+            data = self._request("GET", path, api_key=api_key).get("data")
+        except SxBetApiError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        order = data.get("order") if isinstance(data, dict) else None
+        if (
+            not isinstance(order, dict)
+            or not order.get("id")
+            or (order_id and order["id"] != order_id)
+            or (not order_id and order.get("clientOrderId") != client_id)
+        ):
+            raise SxBetApiError("sx_invalid_order", "Unexpected SX order identity")
+        return order
 
     def delete_orders_v3(self, api_key: str, order_ids: list[str]) -> dict[str, Any]:
-        return self._request("DELETE", "/orders-v3", json_body={"orderIds": order_ids}, api_key=api_key)
+        return self._request(
+            "DELETE", "/orders-v3", json_body={"orders": [{"orderId": i} for i in order_ids]}, api_key=api_key
+        )
 
     def delete_market_orders_v3(self, api_key: str, market_hash: str) -> dict[str, Any]:
-        return self._request("DELETE", "/orders-v3/market", json_body={"marketHash": market_hash.lower()}, api_key=api_key)
+        return self._request("DELETE", "/orders-v3/market", params={"marketHash": market_hash.lower()}, api_key=api_key)
 
-    def get_fills(
-        self,
-        api_key: str,
-        *,
-        market_hashes: list[str] | None = None,
-        maker_address: str | None = None,
-    ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {}
-        if market_hashes:
-            params["marketHashes"] = ",".join(h.lower() for h in market_hashes)
-        if maker_address:
-            params["maker"] = maker_address.lower()
-        body = self._request("GET", "/fills", params=params, api_key=api_key)
-        data = body.get("data")
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict) and isinstance(data.get("fills"), list):
-            return data["fills"]
-        return []
+    def get_fills(self, api_key: str, *, order_id: str) -> list[dict[str, Any]]:
+        return self._pages("/fills-v3", api_key, "fills", orderId=order_id)
 
     def get_balance_v3(self, api_key: str) -> list[dict[str, Any]]:
-        body = self._request("GET", "/user/balance-v3", api_key=api_key)
-        data = body.get("data")
-        if isinstance(data, dict) and isinstance(data.get("balances"), list):
-            return data["balances"]
-        if isinstance(data, list):
-            return data
-        return []
+        data = self._request("GET", "/user/balance-v3", api_key=api_key).get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("balances"), list):
+            raise SxBetApiError("sx_invalid_balance", "Invalid SX balance response")
+        return data["balances"]
 
     def get_realtime_token(self, api_key: str) -> str:
         body = self._request("GET", "/user/realtime-token-v3/api-key", api_key=api_key)

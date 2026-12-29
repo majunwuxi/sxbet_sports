@@ -239,3 +239,22 @@ sudo git reset --hard origin/main
 **只探测 `/api/v1/health/live` 不足以判断站点可用**：静态页面由 Nginx 直接托管，后端停摆时首页仍返回 200，只有 `/api/*` 全部失败。`deploy.sh` 的健康检查因此同时校验首页、`index.html` 引用的每个 `/assets/*` 是否真的可取，以及 `/api/v1/health/live` 与 `/api/v1/auth/csrf`；任一项失败即触发回滚。
 
 参考：[systemd 凭据](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)、[Nginx 反向代理](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)、[PostgreSQL pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html)、[Certbot Webroot](https://eff-certbot.readthedocs.io/en/stable/using.html#webroot)。
+
+
+## OBv3 上线验收
+
+在项目根目录执行以下只读检查，使用与服务相同的 Python 虚拟环境。
+
+```sh
+python -m backend.sxbet_preflight
+python -m backend.sxbet_preflight --configured
+```
+
+第一条检查主网和 Toronto 的公开元数据和市场。第二条使用服务配置，验证每个钱包的签名者与 API Key 账户、代理余额接口、实时令牌、活跃订单及可用盘口。不会下单或撤单。输出不包含令牌、密钥或余额。预检失败时先排查网络、钱包部署和凭据。
+
+- 生产模式校验 API 地址、WebSocket 地址、链 ID 和 USDC 是否属于同一官方网络。旧测试网配置需把 647 改为 79479957，并使用 Toronto USDC。主网链 ID 为 4162。
+- 在隔离测试库运行 `alembic upgrade head` 和 `alembic check`。为测试进程设置 `SX_TEST_POSTGRES` 指向该本机测试库即可让 pytest 执行两项 PostgreSQL 对账用例。用例退出时回滚。禁止使用生产库。
+- 先在 Toronto 使用独立测试账户验收 GTC 仅挂单、按 ID 撤单、IOC 部分成交、FOK 未成交、超时后按 clientOrderId 恢复和 worker 重启。逐笔核对账户成交、数据库记录和预算。未通过前请勿切换实盘。
+- 保持 `SXBET_PARLAY_EXECUTION_ENABLED=false`，直到真实询价能够验证每条腿及方向、官方到期时间和成交回执。公开市场信息可能缺少方向，系统将拒绝无法验证的串关。本地报价倒计时无法证明远端剩余有效期。
+- 发送订单前检查 worker 在线。交易使用 REST 轮询对账，盘口使用 WebSocket。监控持续处于 unknown、submitting、cancel_requested 的订单和失败任务。未确认时不要重发或手动释放预算。升级前核对旧版遗留订单，运行中的旧页面需刷新并重新预览。
+- 成交明细用于确认锁定成本和毛回报。赛果推算的盈亏不能替代 SX 的最终净结算，资金核算需核对官方成交与账本。

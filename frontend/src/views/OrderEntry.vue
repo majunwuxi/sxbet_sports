@@ -89,7 +89,7 @@ function startWs() {
     marketHash.value,
     () => api(`/ws-token?wallet_id_param=${encodeURIComponent(wallet.value)}`),
     (patch) => {
-      book.value = patch
+      if (patch.version && patch.version > (book.value?.version || '')) book.value = patch
     },
     () => {
       wsState.value = 'disconnected'

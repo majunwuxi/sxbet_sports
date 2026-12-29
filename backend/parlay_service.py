@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 import uuid
 from datetime import timedelta
 from decimal import Decimal, localcontext
@@ -44,7 +43,7 @@ from .sxbet_signing import (
 )
 from .trading import wallet_for
 
-PARLAY_TTL_SECONDS = 60
+PARLAY_TTL_SECONDS = 60  # Local quote ceiling, never a new market lifetime.
 
 
 def _fingerprint(wallet_uuid: uuid.UUID, legs: list[dict], stake: Decimal) -> str:
@@ -71,7 +70,7 @@ def _validate_legs(db: Session, leg_inputs: list) -> list[tuple[Game, MarketLink
             raise TradingError("mapping_invalid", "串关某一条腿的市场或选项不存在")
         market = db.get(SxMarket, link.market_id)
         game = db.get(Game, link.game_id)
-        if not market or not game or market.status != "ACTIVE":
+        if not market or not game or market.status != "ACTIVE" or market.market_type == 88:
             raise TradingError("market_unavailable", "串关某一条腿的市场不可接单")
         if not valid_link(db, link):
             raise TradingError("mapping_invalid", "串关某一条腿的赛事映射已过期，请刷新市场")
@@ -173,11 +172,16 @@ def bind_and_quote_parlay(
     with Session(engine) as db, db.begin():
         parlay = db.scalar(select(ParlayRequest).where(ParlayRequest.id == parlay_id).with_for_update())
         now = db_now(db)
+        if parlay.state not in ("requesting", "quoted"):
+            raise TradingError("parlay_invalid_state", "已提交的串关不能重新绑定报价")
+        if parlay.parlay_market_hash != mhash or not parlay.quote_expires_at:
+            parlay.quote_expires_at = now + timedelta(seconds=PARLAY_TTL_SECONDS)
+        if parlay.quote_expires_at <= now:
+            raise TradingError("parlay_expired", "串关报价已过期")
         parlay.parlay_market_hash = mhash
         parlay.quoted_percentage_odds = Decimal(pct)
         parlay.quoted_decimal_odds = dec_odds.quantize(Decimal("0.00000001"))
         parlay.expected_payout = payout.quantize(Decimal("0.00000001"))
-        parlay.quote_expires_at = now + timedelta(seconds=PARLAY_TTL_SECONDS)
         parlay.state = "quoted"
         parlay.updated_at = now
         db.add(ParlayEvent(id=uuid.uuid4(), parlay_id=parlay.id, state="quoted", code="quote_fetched"))
@@ -201,13 +205,33 @@ def execute_parlay(engine, settings: Settings, parlay_id: uuid.UUID, adapter_cls
         stake = parlay.stake_amount
         decimals = parlay.base_token_decimals
         pct = int(parlay.quoted_percentage_odds)
+        legs = {leg.market_hash.lower(): leg.is_outcome_one for leg in db.scalars(
+            select(ParlayLeg).where(ParlayLeg.parlay_id == parlay_id)
+        )}
 
     adapter = adapter_cls(settings, wallet)
+    from .sxbet_client import SxBetApiError
+    try:
+        market = adapter.client.find_market(mhash)
+    except SxBetApiError as exc:
+        raise TradingError(exc.code, exc.message) from exc
+    remote = market.get("legs") or []
+    if len(remote) != len(legs) or len(legs) < 2 or {
+        str(leg.get("marketHash")).lower(): leg.get("bettingOutcomeOne") for leg in remote
+    } != legs:
+        raise TradingError("parlay_unverified", "无法核实 SX 串关的全部盘口及方向，已停止提交")
     inspection = adapter.inspect_order(mhash, base_token, stake, pct, "IOC")
     with Session(engine) as db, db.begin():
         parlay = db.scalar(select(ParlayRequest).where(ParlayRequest.id == parlay_id).with_for_update())
         if parlay.state != "quoted":
             raise TradingError("parlay_invalid_state", f"当前状态 ({parlay.state}) 不可提交")
+        if parlay.parlay_market_hash != mhash or parlay.quoted_percentage_odds != pct or not parlay.quote_expires_at:
+            raise TradingError("parlay_changed", "串关报价已变更，请重新确认")
+        now = db_now(db)
+        # SX may reject a late IOC. Never extend the original quote or retry a write.
+        expiry = min(int(parlay.quote_expires_at.timestamp()), int(now.timestamp()) + 15)
+        if expiry <= int(now.timestamp()) + 3:
+            raise TradingError("parlay_expired", "串关报价即将过期")
         reserve_buy_budget(db, settings, parlay.wallet_id, parlay.id, stake, inspection.balance)
         parlay.state = "executing"
         parlay.updated_at = db_now(db)
@@ -225,7 +249,6 @@ def execute_parlay(engine, settings: Settings, parlay_id: uuid.UUID, adapter_cls
                 )
             )
 
-    expiry = int(time.time()) + PARLAY_TTL_SECONDS
     _, result = adapter.sign_and_submit_order(
         market_hash=mhash,
         base_token=base_token,
@@ -241,30 +264,15 @@ def execute_parlay(engine, settings: Settings, parlay_id: uuid.UUID, adapter_cls
     with Session(engine) as db, db.begin():
         parlay = db.scalar(select(ParlayRequest).where(ParlayRequest.id == parlay_id).with_for_update())
         now = db_now(db)
-        if result.ok and result.state in ("filled", "pending", "partially_filled"):
-            parlay.state = "confirmed" if result.state == "filled" else "executing"
-            parlay.external_order_id = result.external_order_id
-            if result.state == "filled":
-                existing_fill = db.scalar(select(ParlayFill).where(ParlayFill.parlay_id == parlay.id))
-                if not existing_fill:
-                    db.add(
-                        ParlayFill(
-                            id=uuid.uuid4(),
-                            parlay_id=parlay.id,
-                            stake=stake,
-                            percentage_odds=Decimal(pct),
-                            decimal_odds=parlay.quoted_decimal_odds or Decimal("1.01"),
-                            expected_payout=parlay.expected_payout or stake,
-                            state="confirmed",
-                            observed_at=now,
-                            confirmed_at=now,
-                        )
-                    )
+        if parlay.state != "executing":
+            return parlay_data(db, parlay)
+        parlay.external_order_id = result.external_order_id
+        parlay.error_code = result.error_code
+        if result.state in ("rejected", "cancelled", "expired"):
+            parlay.state = "failed" if result.state == "cancelled" else result.state
+            release_buy_budget(db, parlay.id)
         else:
-            parlay.state = "rejected" if result.state == "rejected" else result.state
-            parlay.error_code = result.error_code
-            if parlay.state in ("rejected", "failed", "expired"):
-                release_buy_budget(db, parlay.id)
+            parlay.state = "unknown" if result.state == "unknown" else "executing"
         parlay.updated_at = now
         db.add(ParlayEvent(id=uuid.uuid4(), parlay_id=parlay.id, state=parlay.state, code=result.error_code))
         return parlay_data(db, parlay)

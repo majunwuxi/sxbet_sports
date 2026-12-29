@@ -60,7 +60,7 @@ onMounted(() => {
       <header class="page-heading">
         <div>
           <h1>SX Rollup 钱包诊断</h1>
-          <p class="muted">链 ID 4162 · 检查钱包私钥签名、API Key 鉴权、链上 USDC 余额与 OBv3 Escrow 授权状态。</p>
+          <p class="muted">检查钱包私钥签名、API Key 鉴权、链上 USDC 余额与 OBv3 Escrow 授权状态。</p>
         </div>
         <button type="button" class="secondary" :disabled="loading || busy" @click="loadWallets">
           {{ loading || busy ? '检查中…' : '刷新诊断' }}

@@ -142,7 +142,7 @@ class ExchangeAdapter(Protocol):
     ) -> tuple[int, SubmitOrderResult]: ...
     def cancel_order(self, external_order_id: str) -> dict[str, Any]: ...
     def fetch_orders(self, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]: ...
-    def fetch_fills(self, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]: ...
+    def fetch_execution(self, order_id: str | None, client_id: str, market_hash: str) -> dict[str, Any]: ...
     def get_realtime_token(self) -> str: ...
 
 
@@ -208,13 +208,15 @@ class SxBetAdapter:
                 ),
                 None,
             )
-        if selected is None and target_token:
+        if selected is None and target_token and not target_escrow:
             selected = next(
                 (row for row in dict_rows if str(row.get("tokenAddress") or "").lower() == target_token),
                 None,
             )
         if selected is None:
-            selected = dict_rows[0]
+            return None
+        if str(selected.get("userAddress") or "").lower() != self.wallet.signer_address.lower():
+            raise TradingError("sx_account_mismatch", "SX API Key 与签名账户不一致")
         return {
             "available": base_units_to_decimal(selected.get("availableAmount") or "0", decimals),
             "escrowed": base_units_to_decimal(selected.get("escrowedAmount") or "0", decimals),
@@ -383,9 +385,18 @@ class SxBetAdapter:
 
         token_addr = (base_token or str(active_asset.get("baseToken") or self.settings.sx_default_base_token)).lower()
         balance, allowance, allow_status = self.get_balance_and_allowance(token_addr, escrow, decimals)
-        if balance is not None and balance < stake:
+        if (
+            token_addr != str(active_asset.get("baseToken")).lower()
+            or domain.get("chainId") != self.settings.sx_chain_id
+            or not escrow
+            or escrow.lower() != str(active_asset.get("escrowAddress")).lower()
+        ):
+            raise TradingError("sx_network_mismatch", "SX 网络或结算代币不匹配")
+        if allow_status != "proxy_escrow" or balance is None:
+            raise TradingError("sx_proxy_required", "无法验证 SX 代理钱包余额")
+        if balance < stake:
             raise TradingError("balance_insufficient", f"钱包 {symbol} 余额不足")
-        if allow_status != "proxy_escrow" and allowance is not None and allowance < stake:
+        if allowance is not None and allowance < stake:
             raise TradingError("allowance_insufficient", f"OBv3 Escrow {symbol} 授权额度不足，请先在链上授权")
 
         return OrderInspection(
@@ -423,6 +434,12 @@ class SxBetAdapter:
         meta = self.get_metadata()
         domain = meta.get("domain") or {}
         used_salt = salt if salt is not None else generate_salt()
+        asset = meta.get("activeAsset") or {}
+        if (domain.get("chainId") != self.settings.sx_chain_id
+                or str(asset.get("baseToken")).lower() != base_token.lower()
+                or asset.get("decimals") != decimals
+                or str(asset.get("escrowAddress")).lower() != str(domain.get("verifyingContract")).lower()):
+            return used_salt, SubmitOrderResult(ok=False, state="rejected", error_code="sx_network_mismatch")
         try:
             bet_units = stake_to_base_units(stake, decimals)
             order = build_eip712_order(
@@ -440,17 +457,19 @@ class SxBetAdapter:
             return used_salt, SubmitOrderResult(ok=False, state="rejected", error_code="sign_failed", message=str(exc))
 
         payload_order = {
-            "order": serialize_order_for_api(order),
-            "signature": signature,
+            **serialize_order_for_api(order),
+            "orderSignature": signature,
             "timeInForce": time_in_force,
             "clientOrderId": client_order_id,
         }
+        if time_in_force == "GTC":
+            payload_order["postOnly"] = True
         try:
             response = self.client.post_orders_v3(
                 cred.sx_api_key.get_secret_value(), [payload_order], wait_for_outcome=True
             )
         except SxBetApiError as exc:
-            if exc.status_code is not None and 400 <= exc.status_code < 500:
+            if exc.status_code in (400, 401, 403, 422):
                 return used_salt, SubmitOrderResult(ok=False, state="rejected", error_code=exc.code, message=exc.message)
             return used_salt, SubmitOrderResult(ok=False, state="unknown", error_code=exc.code, message=exc.message)
 
@@ -460,28 +479,7 @@ class SxBetAdapter:
         if not isinstance(first, dict):
             return used_salt, SubmitOrderResult(ok=False, state="unknown", error_code="response_unknown")
 
-        status = str(first.get("status") or first.get("outcome") or "").upper()
-        order_id = str(first.get("orderId") or first.get("id") or "") or None
-        raw_filled = first.get("filledSize") or first.get("fillAmount")
-        filled_stake = base_units_to_decimal(raw_filled, decimals) if raw_filled not in (None, "") else None
-        if status in ("ACTIVE", "SUBMITTED", "RESTING"):
-            return used_salt, SubmitOrderResult(ok=True, state="pending", external_order_id=order_id, filled_stake=filled_stake)
-        if status in ("FILLED",):
-            return used_salt, SubmitOrderResult(ok=True, state="filled", external_order_id=order_id, filled_stake=filled_stake or stake)
-        if status in ("PARTIALLY_FILLED",):
-            return used_salt, SubmitOrderResult(ok=True, state="partially_filled", external_order_id=order_id, filled_stake=filled_stake)
-        if status in ("EXPIRED",):
-            return used_salt, SubmitOrderResult(ok=False, state="expired", external_order_id=order_id, error_code="order_expired")
-        if status in ("CANCELLED", "CANCELED"):
-            return used_salt, SubmitOrderResult(ok=False, state="cancelled", external_order_id=order_id, error_code="order_cancelled")
-        if status in ("FAILED", "REJECTED"):
-            return used_salt, SubmitOrderResult(
-                ok=False,
-                state="rejected",
-                error_code=str(first.get("reason") or first.get("errorCode") or "rejected")[:80],
-                message=str(first.get("message") or ""),
-            )
-        return used_salt, SubmitOrderResult(ok=False, state="unknown", external_order_id=order_id, error_code="response_unknown")
+        return used_salt, parse_submission(first, decimals, stake)
 
     def cancel_order(self, external_order_id: str) -> dict[str, Any]:
         cred = self._credential()
@@ -497,16 +495,21 @@ class SxBetAdapter:
         except SxBetApiError as exc:
             raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
 
-    def fetch_fills(self, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]:
-        cred = self._credential()
-        try:
-            return self.client.get_fills(
-                cred.sx_api_key.get_secret_value(),
-                market_hashes=market_hashes,
-                maker_address=self.wallet.wallet_address,
-            )
-        except SxBetApiError as exc:
-            raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
+    def fetch_execution(self, order_id: str | None, client_id: str, market_hash: str) -> dict[str, Any]:
+        key = self._credential().sx_api_key.get_secret_value()
+        order = self.client.get_order(key, order_id, client_id)
+        if not order:
+            return {"order": None, "fills": []}
+        if str(order.get("marketHash")).lower() != market_hash.lower():
+            raise TradingError("sx_order_mismatch", "SX market hash mismatch")
+        fills = self.client.get_fills(key, order_id=order["id"])
+        if any(
+            not row.get("id") or row.get("orderId") != order["id"]
+            or str(row.get("marketHash")).lower() != market_hash.lower()
+            for row in fills
+        ):
+            raise TradingError("sx_fill_mismatch", "SX fill order mismatch")
+        return {"order": order, "fills": list({row["id"]: row for row in fills}.values())}
 
     def get_realtime_token(self) -> str:
         cred = self._credential()
@@ -524,3 +527,23 @@ class SxBetAdapter:
             "implied_prob": canonical_decimal(prob.quantize(Decimal("0.000001"))),
             "decimal_odds": canonical_decimal(dec.quantize(Decimal("0.0001"))),
         }
+
+def parse_submission(first: dict[str, Any], decimals: int, stake: Decimal) -> SubmitOrderResult:
+    oid = first.get("orderId")
+    if first.get("status") == "FAILED":
+        return SubmitOrderResult(ok=False, state="rejected", error_code=str(first.get("failureReason") or "rejected")[:80])
+    outcome = first.get("outcome")
+    if first.get("status") != "SUBMITTED" or not oid or not isinstance(outcome, dict):
+        return SubmitOrderResult(ok=False, state="unknown", external_order_id=oid, error_code="response_unknown")
+    state = outcome.get("state")
+    mapped = {"RESTED": "pending", "FULLY_FILLED": "filled", "PARTIAL_FILL_RESTED": "partially_filled",
+              "PARTIAL_FILL_DONE": "partially_filled", "CANCELLED": "cancelled"}.get(state)
+    amount = str(outcome.get("fillAmount", "0"))
+    if mapped and amount.isdecimal() and len(amount) <= 78:
+        filled = base_units_to_decimal(amount, decimals)
+        if ((mapped == "filled" and filled == stake) or
+                (mapped == "partially_filled" and 0 < filled < stake) or
+                (mapped in ("pending", "cancelled") and not filled)):
+            return SubmitOrderResult(ok=mapped != "cancelled", state=mapped, external_order_id=oid,
+                                     filled_stake=filled, error_code=str(outcome.get("cancelReason") or "")[:80] or None)
+    return SubmitOrderResult(ok=False, state="unknown", external_order_id=oid, error_code="outcome_unconfirmed")

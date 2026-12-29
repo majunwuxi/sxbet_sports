@@ -92,7 +92,7 @@ describe('subscribeSxBook Centrifugo WS', () => {
           pub: {
             data: {
               version: '7',
-              outcomeOne: [{ percentageOdds: '50000000000000000000', size: '25000000' }],
+              outcomeOne: [{ percentageOdds: '40000000000000000000', size: '25000000' }],
               outcomeTwo: [],
             },
           },
@@ -102,8 +102,17 @@ describe('subscribeSxBook Centrifugo WS', () => {
 
     expect(updates).toHaveLength(1)
     expect(updates[0].version).toBe('7')
-    expect(updates[0].outcomeOne[0].decimalOdds).toBe('2.0000')
-    expect(updates[0].outcomeOne[0].impliedProb).toBe('0.500000')
+    expect(updates[0].outcomeTwo[0].decimalOdds).toBe('1.6667')
+    expect(updates[0].outcomeTwo[0].impliedProb).toBe('0.600000')
+    expect(updates[0].outcomeTwo[0].size).toBe('37500000')
+    expect(updates[0].outcomeOne).toEqual([])
+    for (const version of ['6', '7']) {
+      lastSocket!.onmessage?.({data: JSON.stringify({push: {pub: {data: {
+        version, outcomeOne: [], outcomeTwo: []
+      }}}})})
+    }
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(updates).toHaveLength(1)
 
     unsub()
   })

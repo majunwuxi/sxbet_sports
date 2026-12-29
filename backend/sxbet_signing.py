@@ -192,13 +192,13 @@ def build_eip712_order(
 
 
 def serialize_order_for_api(order: dict[str, Any]) -> dict[str, Any]:
-    """Convert numeric fields to decimal strings for JSON submission to POST /orders-v3."""
+    """Serialize a 32-byte hex salt and decimal amount strings for JSON submission to POST /orders-v3."""
     return {
         "marketHash": order["marketHash"],
         "baseToken": order["baseToken"],
         "totalBetSize": str(order["totalBetSize"]),
         "percentageOdds": str(order["percentageOdds"]),
-        "salt": str(order["salt"]),
+        "salt": format(order["salt"], "#066x"),
         "expiry": int(order["expiry"]),
         "maker": order["maker"],
         "isMakerBettingOutcomeOne": bool(order["isMakerBettingOutcomeOne"]),
