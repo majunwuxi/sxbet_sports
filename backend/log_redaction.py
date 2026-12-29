@@ -19,7 +19,7 @@ def _add_url_secrets(raw_url: str, collected: set[str]) -> None:
         return
     if parsed.password and len(parsed.password) >= _MIN_SECRET_LEN:
         collected.add(parsed.password)
-    # 针对 Alchemy/Infura 等带路径密钥的 RPC（如 /v2/<API_KEY> 或 ?key=<API_KEY>）提取末段令牌
+    # 针对带路径密钥的 RPC（如 /v2/<API_KEY> 或 ?key=<API_KEY>）提取末段令牌
     path = parsed.path.strip('/')
     if path and '/' in path:
         tail = path.rsplit('/', 1)[-1]
@@ -48,23 +48,14 @@ def collect_secrets(settings) -> tuple[str, ...]:
             if len(key) >= _MIN_SECRET_LEN:
                 collected.add(key)
 
-    for url_field in ('database_url', 'polygon_rpc_url'):
+    for url_field in ('database_url', 'sx_rpc_url'):
         raw_url = _secret_value(getattr(settings, url_field, None))
         if raw_url:
             _add_url_secrets(raw_url, collected)
 
     wallet_creds = getattr(settings, 'wallet_credentials', None) or {}
     for creds in wallet_creds.values():
-        for field in (
-            'private_key',
-            'clob_api_key',
-            'clob_api_secret',
-            'clob_api_passphrase',
-            'builder_api_key',
-            'builder_api_secret',
-            'builder_api_passphrase',
-            'relayer_api_key',
-        ):
+        for field in ('private_key', 'sx_api_key'):
             raw = _secret_value(getattr(creds, field, None))
             if raw:
                 collected.add(raw)
@@ -123,7 +114,7 @@ def _replace_filter(target: logging.Logger | logging.Handler, redactor: SecretRe
 def install_log_redaction(settings) -> SecretRedactionFilter:
     redactor = SecretRedactionFilter(collect_secrets(settings))
     seen_handlers: set[int] = set()
-    for logger_name in ('', 'polysports', 'polysports.worker', 'uvicorn', 'uvicorn.error'):
+    for logger_name in ('', 'sxbet', 'sxbet.worker', 'uvicorn', 'uvicorn.error'):
         target = logging.getLogger(logger_name)
         _replace_filter(target, redactor)
         for handler in target.handlers:

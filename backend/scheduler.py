@@ -131,7 +131,7 @@ def reschedule_watch(db: Session, game: Game, old_start: datetime) -> None:
 
 def ensure_scheduled(engine) -> None:
     with Session(engine) as db, db.begin():
-        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('polysports-scheduler'))"))
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('sxbet-scheduler'))"))
         now = db_now(db)
         schedules = list(db.scalars(select(SyncSchedule).where(SyncSchedule.enabled.is_(True))))
         for schedule in schedules:
@@ -176,19 +176,6 @@ def ensure_scheduled(engine) -> None:
             if due <= now:
                 due = now + timedelta(minutes=5)
             db.add(Job(id=uuid.uuid4(), kind='cleanup', dedupe_key=cleanup_key, due_at=due, status='pending'))
-        watchdog_slot = now.replace(minute=(now.minute // 10) * 10, second=0, microsecond=0)
-        watchdog_key = 'maintenance:combo-watchdog:' + watchdog_slot.isoformat()
-        if db.scalar(select(Job.id).where(Job.dedupe_key == watchdog_key)) is None:
-            # Keep a short delay so ordinary reconciliation jobs keep priority.
-            db.add(
-                Job(
-                    id=uuid.uuid4(),
-                    kind='combo_watchdog',
-                    dedupe_key=watchdog_key,
-                    due_at=now + timedelta(minutes=10),
-                    status='pending',
-                )
-            )
         from .ou45_snapshots import SNAPSHOT_SLOTS_UTC8, TZ_UTC8, snapshot_dedupe_key
 
         now_bj = now.astimezone(TZ_UTC8)

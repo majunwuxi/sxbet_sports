@@ -48,6 +48,10 @@ export async function login(username: string, password: string): Promise<void> {
   restoredAt = Date.now()
 }
 
+export function csrfHeaders(): Record<string, string> {
+  return session.csrf ? { 'X-CSRF-Token': session.csrf } : {}
+}
+
 export function clearSession(): void {
   session.authenticated = false; session.username = ''; session.csrf = ''; session.expiresAt = ''; restoredAt = 0
 }

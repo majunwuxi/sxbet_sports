@@ -1,5 +1,18 @@
-export const COMBO_DRAFT_KEY = 'polysports_combo_legs'
-export const COMBO_DRAFT_EVENT = 'polysports:combo-draft-changed'
+export const COMBO_DRAFT_KEY = 'sxbet_parlay_legs'
+export const COMBO_DRAFT_EVENT = 'sxbet:parlay-draft-changed'
+
+export interface ParlayDraftLeg {
+  game_id: string
+  market_link_id: string
+  outcome_id: string
+  market_hash: string
+  home: string
+  away: string
+  market_question: string
+  outcome_label: string
+  reference_decimal_odds?: string
+  starts_at?: string
+}
 
 export function notifyComboDraftChanged() {
   if (typeof window !== 'undefined') {
@@ -7,11 +20,20 @@ export function notifyComboDraftChanged() {
   }
 }
 
-export function readComboDraftCount(): number {
+export function readComboDraft(): ParlayDraftLeg[] {
   try {
     const raw = JSON.parse(localStorage.getItem(COMBO_DRAFT_KEY) || '[]')
-    return Array.isArray(raw) ? raw.length : 0
+    return Array.isArray(raw) ? raw : []
   } catch {
-    return 0
+    return []
   }
+}
+
+export function saveComboDraft(legs: ParlayDraftLeg[]) {
+  localStorage.setItem(COMBO_DRAFT_KEY, JSON.stringify(legs))
+  notifyComboDraftChanged()
+}
+
+export function readComboDraftCount(): number {
+  return readComboDraft().length
 }

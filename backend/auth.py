@@ -15,8 +15,8 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import text
 
-SESSION_COOKIE = "__Host-polysports_session"
-LOGIN_COOKIE = "__Host-polysports_login"
+SESSION_COOKIE = "__Host-sxbet_session"
+LOGIN_COOKIE = "__Host-sxbet_login"
 SESSION_SECONDS = 8 * 60 * 60
 LOGIN_SECONDS = 10 * 60
 RATE_LIMIT = 5

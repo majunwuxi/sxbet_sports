@@ -20,7 +20,7 @@ const googleSearchUrl = (game: Game) => {
 
 <template>
   <article class="game-card" :class="{ 'has-matched-order': game.has_matched_order }">
-    <div class="game-meta">{{ game.league?.name || (sport === 'nba' ? 'NBA' : '足球') }} · <template v-if="game.provider === 'polymarket'">{{ sport === 'football' ? 'Polymarket 胜平负' : 'Polymarket NBA' }} · {{ gameBindingName(game.result_binding_state) }} · </template>{{ formatDateTime(game.starts_at) }} · {{ gameStatusName(game.status) }}<span v-if="teamNameNote(game)" class="game-name-note">{{ teamNameNote(game) }}</span></div>
+    <div class="game-meta">{{ game.league?.name || (sport === 'nba' ? 'NBA' : '足球') }} · <template v-if="game.provider === 'sxbet'">{{ sport === 'football' ? 'SX Bet 足球' : 'SX Bet NBA' }} · {{ gameBindingName(game.result_binding_state) }} · </template>{{ formatDateTime(game.starts_at) }} · {{ gameStatusName(game.status) }}<span v-if="teamNameNote(game)" class="game-name-note">{{ teamNameNote(game) }}</span></div>
     <div class="matchup">
       <div v-for="team in [game.home_team, game.away_team]" :key="team.id" class="team">
         <img v-if="team.logo_url" :src="team.logo_url" alt="" @error="team.logo_url = null">
@@ -44,8 +44,8 @@ const googleSearchUrl = (game: Game) => {
     <p v-if="game.has_matched_order" class="game-filled">● 已成交</p>
     <div class="game-actions">
       <button class="text-button" @click="emit('detail', game)">查看详情</button>
-      <button v-if="game.provider !== 'polymarket'" class="text-button" @click="emit('follow', game)">关注赛事</button>
-      <button class="text-button" :disabled="polyLoading" @click="emit('poly', game)">在 Polymarket 查看 ↗</button>
+      <button v-if="game.provider !== 'sxbet'" class="text-button" @click="emit('follow', game)">关注赛事</button>
+      <button class="text-button" :disabled="polyLoading" @click="emit('poly', game)">在 SX Bet 查看 ↗</button>
       <a class="text-button" :href="googleSearchUrl(game)" target="_blank" rel="noopener noreferrer">Google 搜索 ↗</a>
     </div>
   </article>

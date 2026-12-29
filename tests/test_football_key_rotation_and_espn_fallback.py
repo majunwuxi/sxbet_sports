@@ -172,7 +172,7 @@ def test_worker_fetch_and_apply_espn_fallback_when_api_football_exhausted(monkey
     watch = S(id=watch_id, game_id=game_id, state='active', first_due_at=now, last_checked_at=None, completed_at=None, updated_at=now)
     game = S(
         id=game_id,
-        provider='polymarket',
+        provider='sxbet',
         external_id='200100',
         sport='football',
         starts_at=datetime(2026, 12, 13, 16, 0, tzinfo=UTC),

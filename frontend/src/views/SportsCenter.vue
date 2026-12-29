@@ -15,7 +15,7 @@ import { notifyComboDraftChanged } from '../utils/comboDraft'
 type Team = { id: string; source_name: string; name_zh: string | null; translation_status: string; name_zh_source?: string | null; logo_url: string | null }
 type Game = { id: string; provider: string; starts_at: string; status: string; home_team: Team; away_team: Team; home_score: number | null; away_score: number | null; league: {name:string} | null; last_synced_at:string | null; result_binding_state:string | null; result_detected_at:string | null; result_check_at:string | null; has_matched_order:boolean }
 const route=useRoute()
-const comboKey='polysports_combo_legs'
+const comboKey='sxbet_parlay_legs'
 type DraftLeg={market_link_id:string;outcome_id:string;label:string;reference_price?:string|null}
 function readComboDraft():DraftLeg[]{
   try{
@@ -303,21 +303,8 @@ async function followGame(game:Game) {
 }
 function closeDetail(){detailModal.value?.close()}
 const polySlugs=new Map<string,string>(),polyBusy=ref<string|null>(null)
-async function openPolymarket(game:Game){
-  if(polyBusy.value)return
-  polyBusy.value=game.id
-  try{
-    let slug=polySlugs.get(game.id)
-    if(!slug){
-      const data=await api('/games/'+game.id+'/live-markets')
-      const events=Array.isArray(data?.events)?data.events:[]
-      slug=events.map((event:any)=>event.slug).find((value:any)=>typeof value==='string'&&value)||null
-      if(slug)polySlugs.set(game.id,slug)
-    }
-    if(!slug){message.value='未找到本场比赛的 Polymarket 页面。';return}
-    window.open('https://polymarket.com/event/'+encodeURIComponent(slug),'_blank','noopener,noreferrer')
-  }catch(e){message.value=e instanceof Error?e.message:'Polymarket 页面查询失败，请稍后重试。'}
-  finally{if(polyBusy.value===game.id)polyBusy.value=null}
+async function openPolymarket(_game:Game){
+  window.open('https://sx.bet/','_blank','noopener,noreferrer')
 }
 async function showDetail(game:Game) {
   await (detailModal.value?.open(game) ?? Promise.resolve())

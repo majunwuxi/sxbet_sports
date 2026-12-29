@@ -198,7 +198,7 @@ def display_team(team) -> dict:
         candidate_name, candidate_logo = match
         if not name_zh and candidate_name:
             name_zh, name_source = candidate_name, 'sportsmatch'
-        placeholder = logo == 'https://polymarket-upload.s3.us-east-2.amazonaws.com/soccer-ball.png'
+        placeholder = False
         if (not logo or placeholder) and candidate_logo:
             logo = candidate_logo
     return {

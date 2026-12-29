@@ -33,7 +33,7 @@ def binding_summary(engine, sport: str, limit: int):
             db.execute(
                 select(ResultBindingRequest.state, func.count())
                 .join(Game, Game.id == ResultBindingRequest.game_id)
-                .where(Game.sport == sport, Game.provider == 'polymarket')
+                .where(Game.sport == sport, Game.provider == 'sxbet')
                 .group_by(ResultBindingRequest.state)
             ).all()
         )
@@ -44,7 +44,7 @@ def binding_summary(engine, sport: str, limit: int):
                 .join(Game, Game.id == ResultBindingRequest.game_id)
                 .where(
                     Game.sport == sport,
-                    Game.provider == 'polymarket',
+                    Game.provider == 'sxbet',
                     ResultBindingRequest.state == 'needs_review',
                     func.jsonb_array_length(ResultBindingRequest.candidates) > 0,
                 )
@@ -58,7 +58,7 @@ def binding_summary(engine, sport: str, limit: int):
             .join(home_team, home_team.id == Game.home_team_id)
             .join(away_team, away_team.id == Game.away_team_id)
             .outerjoin(League, League.id == Game.league_id)
-            .where(Game.sport == sport, Game.provider == 'polymarket')
+            .where(Game.sport == sport, Game.provider == 'sxbet')
             .order_by(Game.starts_at, Game.id)
         )
         rows = db.execute(query.where(ResultBindingRequest.state == 'needs_review').limit(limit + 1)).all()
@@ -183,7 +183,7 @@ def retry_pending_bindings(
                 .join(Game, Game.id == ResultBindingRequest.game_id)
                 .where(
                     Game.sport == sport,
-                    Game.provider == 'polymarket',
+                    Game.provider == 'sxbet',
                     ResultBindingRequest.state == 'pending',
                 )
                 .order_by(Game.starts_at, Game.id)

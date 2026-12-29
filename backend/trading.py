@@ -1,3 +1,5 @@
+"""SX Bet OBv3 single-order preview, idempotent submission, cancellation, and serialization."""
+
 from __future__ import annotations
 
 import base64
@@ -5,27 +7,25 @@ import hashlib
 import hmac
 import json
 import logging
-import re
+import time
 import uuid
 from datetime import timedelta
-from decimal import Decimal, localcontext
+from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .close_policy import assert_close_allowed, close_decision, game_result_state
 from .config import Settings
-from .market_api import wallet_id
+from .exchange_adapter import SxBetAdapter, TradingError
 from .markets import valid_link
 from .models import (
     Game,
     Job,
     MarketLink,
-    MarketOutcome,
-    PolyEvent,
-    PolyMarket,
     ResultBindingRequest,
+    SxMarket,
+    SxOutcome,
     Team,
     TradeFill,
     TradeIntent,
@@ -33,459 +33,283 @@ from .models import (
     TradeSubmission,
     WatchedGame,
 )
-from .order_resolution import judge_score_detail
+from .order_resolution import judge_sx_outcome
 from .pnl import single_pnl
 from .prefetch import objects_by_id
 from .scheduler import db_now, watch_game
-from .trading_gateway import Gateway, TradingError, finite_decimal, restriction
+from .sxbet_signing import (
+    DEFAULT_LADDER_STEP_SIZE,
+    SigningError,
+    canonical_decimal,
+    decimal_odds_to_prob,
+    expected_payout,
+    parse_decimal,
+    percentage_odds_to_prob,
+    prob_to_decimal_odds,
+    prob_to_percentage_odds,
+    round_percentage_odds_to_ladder,
+)
 
 PREVIEW_SECONDS = 30
-log = logging.getLogger('polysports.trading')
+DEFAULT_ORDER_TTL_SECONDS = 3600
+log = logging.getLogger("sxbet.trading")
 
 
-def canonical(number: Decimal) -> str:
-    text = format(number, 'f')
-    return text.rstrip('0').rstrip('.') if '.' in text else text
-
-
-def exact_notional(price, size):
-    with localcontext() as ctx:
-        ctx.prec = 80
-        return price * size
+def wallet_id(address: str) -> uuid.UUID:
+    return uuid.uuid5(uuid.NAMESPACE_URL, "sxbet-wallet:" + address.lower())
 
 
 def wallet_for(settings: Settings, ident: uuid.UUID):
     value = next((w for w in settings.wallets if wallet_id(w.wallet_address) == ident), None)
     if value is None:
-        raise TradingError('wallet_not_found', '未找到已配置的钱包')
+        raise TradingError("wallet_not_found", "未找到已配置的钱包")
     return value
 
 
-def normalize(body):
-    price = finite_decimal(body.limit_price, '价格')
-    size = finite_decimal(body.size, '份额')
-    data = {
-        'wallet_id': str(body.wallet_id),
-        'market_link_id': str(body.market_link_id),
-        'outcome_id': str(body.outcome_id),
-        'side': body.side,
-        'limit_price': canonical(price),
-        'size': canonical(size),
-    }
-    order_type = getattr(body, 'order_type', 'GTC')
-    parent = getattr(body, 'parent_trade_id', None)
-    if order_type == 'FOK':
-        if body.side != 'SELL' or parent is None:
-            raise TradingError('invalid_amount', '立即平仓需要原买入订单和卖出方向')
-        data.update({'order_type': 'FOK', 'parent_trade_id': str(parent)})
-    elif order_type != 'GTC' or parent is not None:
-        raise TradingError('invalid_amount', '订单类型与来源不一致')
-    return data, price, size
-
-
-def verify_close_origin(db, body, size):
-    if getattr(body, 'order_type', 'GTC') != 'FOK':
-        return
-    original = db.get(TradeIntent, body.parent_trade_id)
-    if not original or original.side != 'BUY' or original.matched_size is None or original.matched_size <= 0:
-        raise TradingError('position_unavailable', '原订单没有可核实的买入成交')
-    if (
-        original.wallet_id != body.wallet_id
-        or original.market_link_id != body.market_link_id
-        or original.outcome_id != body.outcome_id
-    ):
-        raise TradingError('position_mismatch', '平仓钱包或资产与原订单不一致')
-    active = db.scalar(
-        select(TradeIntent.id)
-        .where(
-            TradeIntent.parent_trade_id == original.id,
-            TradeIntent.state.in_(['submitting', 'pending', 'partially_filled', 'unknown']),
-        )
-        .limit(1)
-    )
-    if active:
-        raise TradingError('duplicate_unresolved', '原订单已有未解决的平仓请求')
-    sold = db.scalar(
-        select(func.coalesce(func.sum(TradeIntent.matched_size), 0)).where(
-            TradeIntent.parent_trade_id == original.id, TradeIntent.state.in_(['filled', 'cancelled'])
-        )
-    )
-    with localcontext() as context:
-        context.prec = 90
-        remaining = original.matched_size - sold
-    if size > remaining:
-        raise TradingError('position_unavailable', '平仓份额超过原订单未平仓的已成交数量')
-
-
-def fingerprint(data):
-    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
-def encode_token(settings, payload):
-    value = (
-        base64.urlsafe_b64encode(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode())
-        .decode()
-        .rstrip('=')
-    )
-    signature = hmac.new(
-        settings.auth_secret.get_secret_value().encode(), ('single-preview:' + value).encode(), hashlib.sha256
-    ).hexdigest()
-    return value + '.' + signature
-
-
-def decode_token(settings, token):
+def resolve_odds_input(body, ladder_step_size: int = DEFAULT_LADDER_STEP_SIZE) -> tuple[int, Decimal, Decimal]:
+    """Accept percentage_odds, implied_prob, or decimal_odds and normalize to ladder-rounded values."""
     try:
-        encoded, signature = token.split('.', 1)
+        if getattr(body, "percentage_odds", None):
+            raw_pct = int(parse_decimal(body.percentage_odds, "percentage_odds"))
+        elif getattr(body, "decimal_odds", None):
+            raw_pct = prob_to_percentage_odds(decimal_odds_to_prob(body.decimal_odds))
+        elif getattr(body, "implied_prob", None):
+            raw_pct = prob_to_percentage_odds(body.implied_prob)
+        else:
+            raise TradingError("invalid_odds", "必须提供赔率或隐含概率")
+        pct = round_percentage_odds_to_ladder(raw_pct, ladder_step_size)
+        prob = percentage_odds_to_prob(pct)
+        dec_odds = prob_to_decimal_odds(prob)
+        return pct, prob, dec_odds
+    except SigningError as exc:
+        raise TradingError("invalid_odds", str(exc)) from exc
+
+
+def normalize_order_request(body, ladder_step_size: int = DEFAULT_LADDER_STEP_SIZE):
+    try:
+        stake = parse_decimal(body.stake_amount, "投注额")
+    except SigningError as exc:
+        raise TradingError("invalid_amount", str(exc)) from exc
+    if stake <= 0 or stake.adjusted() >= 20 or stake.as_tuple().exponent < -18:
+        raise TradingError("invalid_amount", "投注额超出有效精度或范围")
+
+    order_mode = getattr(body, "order_mode", "taker")
+    if order_mode not in ("maker", "taker"):
+        raise TradingError("invalid_mode", "order_mode 仅支持 maker 或 taker")
+    tif = getattr(body, "time_in_force", "GTC" if order_mode == "maker" else "IOC")
+    if order_mode == "maker" and tif != "GTC":
+        raise TradingError("invalid_tif", "Maker 挂单仅支持 GTC")
+    if order_mode == "taker" and tif not in ("IOC", "FOK"):
+        raise TradingError("invalid_tif", "Taker 吃单仅支持 IOC 或 FOK")
+
+    pct, prob, dec_odds = resolve_odds_input(body, ladder_step_size)
+    payout = expected_payout(stake, prob)
+    expiry_seconds = int(getattr(body, "expiry_seconds", DEFAULT_ORDER_TTL_SECONDS) or DEFAULT_ORDER_TTL_SECONDS)
+    if not (60 <= expiry_seconds <= 7 * 86400):
+        raise TradingError("invalid_expiry", "订单有效期必须在 60 秒到 7 天之间")
+
+    data = {
+        "wallet_id": str(body.wallet_id),
+        "market_link_id": str(body.market_link_id),
+        "outcome_id": str(body.outcome_id),
+        "order_mode": order_mode,
+        "time_in_force": tif,
+        "stake_amount": canonical_decimal(stake),
+        "percentage_odds": str(pct),
+        "implied_prob": canonical_decimal(prob.quantize(Decimal("0.000000000001"))),
+        "decimal_odds": canonical_decimal(dec_odds.quantize(Decimal("0.00000001"))),
+        "expected_payout": canonical_decimal(payout.quantize(Decimal("0.00000001"))),
+        "expiry_seconds": expiry_seconds,
+    }
+    return data, stake, pct, prob, dec_odds, payout, expiry_seconds
+
+
+def fingerprint(data: dict) -> str:
+    stable = {k: v for k, v in data.items() if k != "expiry_seconds"}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def encode_token(settings: Settings, payload: dict) -> str:
+    value = base64.urlsafe_b64encode(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).decode().rstrip("=")
+    signature = hmac.new(
+        settings.auth_secret.get_secret_value().encode(), ("sx-single-preview:" + value).encode(), hashlib.sha256
+    ).hexdigest()
+    return f"{value}.{signature}"
+
+
+def decode_token(settings: Settings, token: str) -> dict:
+    try:
+        encoded, signature = token.split(".", 1)
         expected = hmac.new(
-            settings.auth_secret.get_secret_value().encode(), ('single-preview:' + encoded).encode(), hashlib.sha256
+            settings.auth_secret.get_secret_value().encode(), ("sx-single-preview:" + encoded).encode(), hashlib.sha256
         ).hexdigest()
         if not hmac.compare_digest(signature, expected):
-            raise ValueError()
-        value = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
+            raise ValueError("bad sig")
+        value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
         if not isinstance(value, dict):
-            raise ValueError()  # noqa: TRY004 — 由下方 except 统一转为 preview_stale
+            raise ValueError("not dict")
         return value
     except Exception as exc:
-        raise TradingError('preview_stale', '预览无效或已过期，请重新预览') from exc
+        raise TradingError("preview_stale", "预览无效或已过期，请重新预览") from exc
 
 
-def resolve(db, body, closing=False):
-    """开仓要求赛事映射在 15 分钟内确认；平仓只核对持仓的市场与资产身份。"""
-    link = db.get(MarketLink, body.market_link_id)
-    outcome = db.get(MarketOutcome, body.outcome_id)
+def resolve_link(db: Session, market_link_id: uuid.UUID, outcome_id: uuid.UUID):
+    link = db.get(MarketLink, market_link_id)
+    outcome = db.get(SxOutcome, outcome_id)
     if not link or not outcome or link.market_id != outcome.market_id:
-        raise TradingError('mapping_invalid', '市场映射不存在')
-    market = db.get(PolyMarket, link.market_id)
-    if (
-        not market
-        or market.accepting_orders is not True
-        or market.protocol_version not in ('v1', 'v2')
-        or outcome.asset_kind != ('position' if market.protocol_version == 'v2' else 'ctf_token')
-    ):
-        raise TradingError('market_unavailable', '市场不可接单或协议未核实')
-    if closing:
-        # 已结算或赛果已确认的持仓不能平仓；界面按钮之外再做一次硬校验。
-        assert_close_allowed(db, db.get(Game, link.game_id), market)
-    else:
-        if not valid_link(db, link):
-            raise TradingError('mapping_invalid', '赛事映射未确认或已过期')
-        if link.evidence.get('combo_only'):
-            raise TradingError('market_unavailable', '该附加市场仅支持加入组合')
+        raise TradingError("mapping_invalid", "市场映射或选项不存在")
+    market = db.get(SxMarket, link.market_id)
+    if not market or market.status != "ACTIVE":
+        raise TradingError("market_unavailable", "市场当前不可接单")
+    if not valid_link(db, link):
+        raise TradingError("mapping_invalid", "赛事映射未确认或已过期，请先刷新市场")
     return link, market, outcome
 
 
-def event_for_inspection(db, link, market):
-    event = db.get(PolyEvent, market.poly_event_id)
-    if event is not None:
-        event._expected_source_game_id = link.evidence.get('source_game_id')
-    return event
-
-
-def inspection_event(db, link, market, closing):
-    """平仓跳过 Gamma 赛事核对：持仓身份由真实盘口、余额与原订单核验，不依赖赛事映射。"""
-    if closing:
-        return None
-    event = event_for_inspection(db, link, market)
-    if event is None:
-        raise TradingError('market_unavailable', '市场来源不可用')
-    return event
-
-
-def prepare(engine, settings, body, gateway_cls=Gateway):
-    data, price, size = normalize(body)
+def prepare(engine, settings: Settings, body, adapter_cls=SxBetAdapter) -> dict:
     wallet = wallet_for(settings, body.wallet_id)
-    closing = getattr(body, 'order_type', None) == 'FOK'
-    # 先结束只读事务，再执行外部 HTTP/RPC 调用，避免长期占用连接池连接。
+    adapter = adapter_cls(settings, wallet)
+    meta = adapter.get_metadata()
+    step_size = int(meta.get("oddsLadderStepSize") or DEFAULT_LADDER_STEP_SIZE)
+    data, stake, pct, prob, dec_odds, payout, _ = normalize_order_request(body, step_size)
+
     with Session(engine) as db:
-        verify_close_origin(db, body, size)
-        link, market, outcome = resolve(db, body, closing)
+        link, market, outcome = resolve_link(db, body.market_link_id, body.outcome_id)
         game_id = link.game_id
-        event = inspection_event(db, link, market, closing)
+        market_hash = market.market_hash
+        base_token = market.base_token
         now = db_now(db)
-    with gateway_cls(settings, wallet) as gateway:
-        context = gateway.inspect(market, outcome, body.side, price, size, event)
-    if not context.get('hash'):
-        raise TradingError('book_unavailable', '订单簿缺少有效版本标识')
+
+    inspection = adapter.inspect_order(market_hash, base_token, stake, pct, data["time_in_force"])
     token = encode_token(
         settings,
         {
-            'fingerprint': fingerprint(data),
-            'book_hash': context['hash'],
-            'expires_at': int((now + timedelta(seconds=PREVIEW_SECONDS)).timestamp()),
+            "fingerprint": fingerprint(data),
+            "book_version": inspection.book_version,
+            "expires_at": int((now + timedelta(seconds=PREVIEW_SECONDS)).timestamp()),
         },
     )
     return {
-        'preview_token': token,
-        'expires_at': (now + timedelta(seconds=PREVIEW_SECONDS)).isoformat(),
-        'game_id': str(game_id),
+        "preview_token": token,
+        "expires_at": (now + timedelta(seconds=PREVIEW_SECONDS)).isoformat(),
+        "game_id": str(game_id),
+        "market_hash": market_hash,
+        "is_outcome_one": outcome.is_outcome_one,
+        "base_token": inspection.base_token,
+        "base_token_symbol": inspection.base_token_symbol,
+        "base_token_decimals": inspection.base_token_decimals,
+        "ladder_step_size": inspection.ladder_step_size,
+        "min_order_size": canonical_decimal(inspection.min_order_size),
+        "balance": canonical_decimal(inspection.balance) if inspection.balance is not None else None,
+        "allowance": canonical_decimal(inspection.allowance) if inspection.allowance is not None else None,
+        "allowance_status": inspection.allowance_status,
+        "maintenance_post_only": inspection.maintenance_post_only,
+        "book_observed_at": now.isoformat(),
         **data,
-        'estimated_notional': canonical(exact_notional(price, size)),
-        'fee_estimate': None,
-        'book_observed_at': now.isoformat(),
-        'tick_size': context['tick'],
-        'min_order_size': context['minimum'],
-        'balance': context['balance'],
-        'allowance_status': context['allowance_status'],
-        'warnings': ['真实资金订单；接受不代表成交'],
+        "warnings": ["SX Bet 真实资金订单；Maker 挂单未成交前可撤单"],
     }
 
 
-def get_existing(db, wallet, request_id, fp):
+def get_existing(db: Session, wallet_uuid: uuid.UUID, request_id: uuid.UUID, fp: str) -> TradeIntent | None:
     intent = db.scalar(
-        select(TradeIntent).where(TradeIntent.wallet_id == wallet, TradeIntent.client_request_id == request_id)
+        select(TradeIntent).where(TradeIntent.wallet_id == wallet_uuid, TradeIntent.client_request_id == request_id)
     )
     if intent and intent.request_fingerprint != fp:
-        raise TradingError('idempotency_conflict', '同一幂等键对应不同订单参数')
+        raise TradingError("idempotency_conflict", "同一幂等键对应不同订单参数")
     return intent
 
 
-def fill_observation_query():
-    return select(TradeStateEvent.intent_id, func.min(TradeStateEvent.created_at)).where(
-        TradeStateEvent.state.in_(('partially_filled', 'filled'))
-    ).group_by(TradeStateEvent.intent_id)
-
-
-def prefetch_intents(db, intents):
-    intents = list(intents)
-    if not intents:
-        return {}
-    game_ids = {intent.game_id for intent in intents}
-    link_ids = {intent.market_link_id for intent in intents}
-    outcome_ids = {intent.outcome_id for intent in intents}
-    games = objects_by_id(db, Game, game_ids)
-    links = objects_by_id(db, MarketLink, link_ids)
-    markets = objects_by_id(db, PolyMarket, {link.market_id for link in links.values()})
-    outcomes = objects_by_id(db, MarketOutcome, outcome_ids)
-    teams = objects_by_id(
-        db, Team, {game.home_team_id for game in games.values()} | {game.away_team_id for game in games.values()}
-    )
-    bindings = (
-        {
-            binding.game_id: binding
-            for binding in db.scalars(select(ResultBindingRequest).where(ResultBindingRequest.game_id.in_(game_ids)))
-        }
-        if game_ids
-        else {}
-    )
-    watches = {
-        watch.game_id: watch
-        for watch in db.scalars(select(WatchedGame).where(WatchedGame.game_id.in_(game_ids)))
-    }
-    watch_ids = {watch.id for watch in watches.values()}
-    jobs = (
-        {
-            job.watched_game_id: job
-            for job in db.scalars(
-                select(Job).where(Job.watched_game_id.in_(watch_ids), Job.kind == 'result_poll')
-            )
-        }
-        if watch_ids
-        else {}
-    )
-    observations = dict(db.execute(fill_observation_query().where(
-        TradeStateEvent.intent_id.in_([intent.id for intent in intents])
-    )).all())
-    result = {}
-    for intent in intents:
-        link = links.get(intent.market_link_id)
-        game = games.get(intent.game_id)
-        watch = watches.get(intent.game_id)
-        result[intent.id] = {
-            'game': game,
-            'link': link,
-            'market': markets.get(link.market_id) if link else None,
-            'outcome': outcomes.get(intent.outcome_id),
-            'home': teams.get(game.home_team_id) if game else None,
-            'away': teams.get(game.away_team_id) if game else None,
-            'binding': bindings.get(intent.game_id),
-            'watch': watch,
-            'job': jobs.get(watch.id) if watch else None,
-            'first_fill_observed_at': observations.get(intent.id),
-        }
-    return result
-
-
-def as_data(intent, db=None, fills=None, related=None):
-    value = {
-        'id': str(intent.id),
-        'source': 'external' if intent.external_asset_id else 'local',
-        'wallet_id': str(intent.wallet_id),
-        'game_id': str(intent.game_id) if intent.game_id else None,
-        'market_link_id': str(intent.market_link_id) if intent.market_link_id else None,
-        'outcome_id': str(intent.outcome_id) if intent.outcome_id else None,
-        'side': intent.side,
-        'order_type': intent.order_type,
-        'parent_trade_id': str(intent.parent_trade_id) if intent.parent_trade_id else None,
-        'limit_price': canonical(intent.limit_price),
-        'size': canonical(intent.requested_size),
-        'state': intent.state,
-        'external_order_id': intent.external_order_id,
-        'matched_size': canonical(intent.matched_size) if intent.matched_size is not None else None,
-        'cancel_state': intent.cancel_state,
-        'error_code': intent.error_code,
-        'retry_after_seconds': intent.retry_after_seconds,
-        'created_at': intent.created_at.isoformat(),
-        'updated_at': intent.updated_at.isoformat(),
-    }
-    if intent.external_asset_id and fills is not None:
-        confirmed = [fill for fill in fills if str(fill['status']).upper() == 'CONFIRMED']
-        with localcontext() as ctx:
-            ctx.prec = 90
-            if confirmed and sum(fill['size'] for fill in confirmed) == intent.matched_size:
-                value['filled_amount'] = canonical(sum(fill['size'] * fill['price'] for fill in confirmed))
-    if intent.game_id is None:
-        return {**value, 'market_question': intent.external_condition_id, 'outcome_label': intent.external_asset_id,
-                'close_blocked': True, 'close_block_reason': '订单尚未关联赛事'}
-    if db:
-        if related is not None:
-            game = related.get('game')
-            link = related.get('link')
-            market = related.get('market')
-            outcome = related.get('outcome')
-            home = related.get('home')
-            away = related.get('away')
-            binding = related.get('binding')
-            watch = related.get('watch')
-            job = related.get('job')
-            observed = related.get('first_fill_observed_at')
-            finished = game.status == 'finished'
-            verified = bool(
-                binding
-                and binding.state == 'bound'
-                and finished
-                and game.home_score is not None
-                and game.away_score is not None
-            )
-        else:
-            game = db.get(Game, intent.game_id)
-            link = db.get(MarketLink, intent.market_link_id)
-            market = db.get(PolyMarket, link.market_id)
-            outcome = db.get(MarketOutcome, intent.outcome_id)
-            home = db.get(Team, game.home_team_id)
-            away = db.get(Team, game.away_team_id)
-            finished, verified = game_result_state(db, game)
-            watch = db.scalar(select(WatchedGame).where(WatchedGame.game_id == game.id))
-            job = (
-                db.scalar(select(Job).where(Job.watched_game_id == watch.id, Job.kind == 'result_poll'))
-                if watch
-                else None
-            )
-            observation = db.execute(fill_observation_query().where(TradeStateEvent.intent_id == intent.id)).first()
-            observed = observation[1] if observation else None
-        blocked, reason = close_decision(score_verified=verified, accepting_orders=market.accepting_orders)
-        won, basis = (
-            judge_score_detail(
-                sport=game.sport,
-                question=market.question,
-                outcome_label=outcome.label,
-                home=getattr(home, 'source_name', None),
-                away=getattr(away, 'source_name', None),
-                home_score=game.home_score if verified else None,
-                away_score=game.away_score if verified else None,
-                provider_status=game.provider_status,
-            )
-            if verified
-            else (None, '外部赛果尚未绑定核实或比分未确认')
-        )
-        value.update(
-            {
-                'home': home.name_zh or home.source_name,
-                'away': away.name_zh or away.source_name,
-                'sport': game.sport,
-                'starts_at': game.starts_at.isoformat(),
-                'first_poll_at': watch.first_due_at.isoformat() if watch else None,
-                'next_poll_at': job.due_at.isoformat() if job and job.status == 'pending' else None,
-                'first_fill_observed_at': observed.isoformat() if observed else None,
-                'market_question': market.question,
-                'outcome_label': outcome.label,
-                'game_finished': finished,
-                'score_verified': verified,
-                'result_won': won,
-                'result_basis': basis,
-                'close_blocked': blocked,
-                'close_block_reason': reason,
-            }
-        )
-        if fills is None:
-            fills = [
-                {'size': x.size, 'price': x.price, 'status': x.status, 'matched_at': x.matched_at}
-                for x in db.scalars(select(TradeFill).where(TradeFill.intent_id == intent.id))
-            ]
-        matched_at = max(
-            (fill['matched_at'] for fill in fills if fill.get('matched_at') and str(fill['status']).upper() == 'CONFIRMED'),
-            default=None,
-        )
-        value['last_matched_at'] = matched_at.isoformat() if matched_at else None
-        value['pnl'] = single_pnl(
-            side=intent.side,
-            matched_size=intent.matched_size,
-            limit_price=intent.limit_price,
-            result_won=won,
-            fills=fills,
-            score_verified=verified,
-        )
-    return value
-
-
-def save_result(engine, intent_id, state, code=None, order_id=None, retry_after=None):
+def save_result(
+    engine,
+    intent_id: uuid.UUID,
+    state: str,
+    *,
+    code: str | None = None,
+    order_id: str | None = None,
+    filled_stake: Decimal | None = None,
+    salt: int | None = None,
+) -> None:
     with Session(engine) as db, db.begin():
         job = db.scalar(select(Job).where(Job.trade_intent_id == intent_id).with_for_update())
         intent = db.scalar(select(TradeIntent).where(TradeIntent.id == intent_id).with_for_update())
-        if not intent or intent.state not in ('submitting', 'unknown'):
+        if not intent or intent.state not in ("submitting", "unknown", "pending", "partially_filled"):
             return
         now = db_now(db)
-        if state == 'rejected' and intent.side == 'BUY':
+        if state in ("rejected", "expired", "cancelled") and (filled_stake is None or filled_stake <= 0):
             from .risk_limits import release_buy_budget
 
             release_buy_budget(db, intent_id)
         intent.state = state
-        intent.external_order_id = order_id
+        if order_id:
+            intent.external_order_id = order_id
+        if filled_stake is not None:
+            intent.filled_stake = filled_stake
+        if salt is not None:
+            intent.salt = str(salt)
         intent.error_code = code
-        intent.retry_after_seconds = retry_after
         intent.updated_at = now
+
         submission = db.scalar(select(TradeSubmission).where(TradeSubmission.intent_id == intent_id).with_for_update())
-        submission.state = state
-        submission.error_code = code
-        submission.finished_at = now
+        if submission:
+            submission.state = state
+            submission.error_code = code
+            submission.finished_at = now
         db.add(TradeStateEvent(id=uuid.uuid4(), intent_id=intent.id, state=state, code=code))
-        if state == 'pending' and order_id:
+
+        if state in ("pending", "partially_filled", "filled") and intent.game_id:
             from .result_binding import request_binding_for_accepted_order
 
             request_binding_for_accepted_order(db, intent.game_id)
-        if job and job.status == 'pending':
-            if state == 'rejected':
-                job.status = 'done'
+        if job and job.status == "pending":
+            if state in ("rejected", "expired", "cancelled"):
+                job.status = "done"
             else:
                 job.due_at = now + timedelta(seconds=30)
 
 
-def _record_intent(engine, settings, body, wallet, request_id, fp, link, token, price, size, closing, balance):
-    from .risk_limits import reserve_buy_budget
-    """在单个事务内锁定相关记录、复核映射与平仓来源，并写入 submitting 状态的订单意图。
+def execute(engine, settings: Settings, body, request_id: uuid.UUID, adapter_cls=SxBetAdapter) -> tuple[uuid.UUID, bool]:
+    wallet = wallet_for(settings, body.wallet_id)
+    adapter = adapter_cls(settings, wallet)
+    meta = adapter.get_metadata()
+    step_size = int(meta.get("oddsLadderStepSize") or DEFAULT_LADDER_STEP_SIZE)
+    data, stake, pct, prob, dec_odds, payout, expiry_seconds = normalize_order_request(body, step_size)
+    fp = fingerprint(data)
 
-    返回 (intent_id, created)。命中同一幂等键的已有订单时 created=False。
-    """
+    with Session(engine) as db:
+        existing = get_existing(db, body.wallet_id, request_id, fp)
+        if existing:
+            return existing.id, False
+
+    token = decode_token(settings, body.preview_token) if getattr(body, "preview_token", None) else None
+    with Session(engine) as db:
+        now = db_now(db)
+        if token and (
+            token.get("fingerprint") != fp
+            or type(token.get("expires_at")) is not int
+            or token["expires_at"] <= int(now.timestamp())
+        ):
+            raise TradingError("preview_stale", "预览已过期或订单参数改变")
+        link, market, outcome = resolve_link(db, body.market_link_id, body.outcome_id)
+        market_hash = market.market_hash
+        base_token = market.base_token
+        is_outcome_one = outcome.is_outcome_one
+
+    inspection = adapter.inspect_order(market_hash, base_token, stake, pct, data["time_in_force"])
+    expiry = int(time.time()) + expiry_seconds
+
+    from .risk_limits import reserve_buy_budget
+
     try:
         with Session(engine) as tx, tx.begin():
             existing = get_existing(tx, body.wallet_id, request_id, fp)
             if existing:
                 return existing.id, False
             tx.scalar(select(Game).where(Game.id == link.game_id).with_for_update())
-            tx.scalar(select(PolyMarket).where(PolyMarket.id == link.market_id).with_for_update())
-            tx.scalar(select(MarketLink).where(MarketLink.id == body.market_link_id).with_for_update())
-            if getattr(body, 'parent_trade_id', None):
-                tx.scalar(select(TradeIntent).where(TradeIntent.id == body.parent_trade_id).with_for_update())
-            verified, _, _ = resolve(tx, body, closing)
-            verify_close_origin(tx, body, size)
+            tx.scalar(select(SxMarket).where(SxMarket.id == link.market_id).with_for_update())
+            verified, _, _ = resolve_link(tx, body.market_link_id, body.outcome_id)
             now = db_now(tx)
-            # 一步式下单没有预览令牌（token=None），过期复检只适用于带令牌的旧两步流程。
-            if token and token['expires_at'] <= int(now.timestamp()):
-                raise TradingError('preview_stale', '预览已过期，请重新预览')
             intent_id = uuid.uuid4()
-            if body.side == 'BUY':
-                with localcontext() as ctx:
-                    ctx.prec = 80
-                    reserve_buy_budget(tx, settings, body.wallet_id, intent_id, price * size, balance)
+            reserve_buy_budget(tx, settings, body.wallet_id, intent_id, stake, inspection.balance)
             intent = TradeIntent(
                 id=intent_id,
                 wallet_id=body.wallet_id,
@@ -495,31 +319,39 @@ def _record_intent(engine, settings, body, wallet, request_id, fp, link, token, 
                 game_id=verified.game_id,
                 market_link_id=verified.id,
                 outcome_id=body.outcome_id,
-                side=body.side,
-                limit_price=price,
-                requested_size=size,
-                state='submitting',
-                order_type=getattr(body, 'order_type', 'GTC'),
-                parent_trade_id=getattr(body, 'parent_trade_id', None),
+                market_hash=market_hash,
+                is_outcome_one=is_outcome_one,
+                order_mode=data["order_mode"],
+                time_in_force=data["time_in_force"],
+                base_token=inspection.base_token,
+                base_token_symbol=inspection.base_token_symbol,
+                base_token_decimals=inspection.base_token_decimals,
+                percentage_odds=Decimal(pct),
+                implied_prob=prob.quantize(Decimal("0.000000000001")),
+                decimal_odds=dec_odds.quantize(Decimal("0.00000001")),
+                stake_amount=stake,
+                expected_payout=payout.quantize(Decimal("0.00000001")),
+                salt="0",
+                expiry=expiry,
+                state="submitting",
             )
             tx.add(intent)
             tx.flush()
             game = tx.get(Game, intent.game_id)
-            if game and game.provider != 'polymarket':
+            if game and game.provider != "sxbet":
                 watch_game(tx, intent.game_id)
-            tx.add(TradeSubmission(id=uuid.uuid4(), intent_id=intent.id, state='submitting'))
-            tx.add(TradeStateEvent(id=uuid.uuid4(), intent_id=intent.id, state='submitting'))
+            tx.add(TradeSubmission(id=uuid.uuid4(), intent_id=intent.id, state="submitting"))
+            tx.add(TradeStateEvent(id=uuid.uuid4(), intent_id=intent.id, state="submitting"))
             tx.add(
                 Job(
                     id=uuid.uuid4(),
-                    kind='trade_reconcile',
-                    dedupe_key='trade:' + str(intent.id),
+                    kind="trade_reconcile",
+                    dedupe_key="trade:" + str(intent.id),
                     trade_intent_id=intent.id,
                     due_at=now + timedelta(seconds=60),
-                    status='pending',
+                    status="pending",
                 )
             )
-            return intent.id, True
     except IntegrityError as exc:
         with Session(engine) as lookup:
             existing = get_existing(lookup, body.wallet_id, request_id, fp)
@@ -529,83 +361,219 @@ def _record_intent(engine, settings, body, wallet, request_id, fp, link, token, 
                 select(TradeIntent).where(
                     TradeIntent.wallet_id == body.wallet_id,
                     TradeIntent.request_fingerprint == fp,
-                    TradeIntent.state.in_(['submitting', 'pending', 'partially_filled', 'unknown']),
+                    TradeIntent.state.in_(["submitting", "pending", "partially_filled", "unknown"]),
                 )
             )
             if active:
-                raise TradingError('duplicate_unresolved', '已有相同参数的未解决订单：' + str(active.id)) from exc
+                raise TradingError("duplicate_unresolved", f"已有相同参数的未解决订单：{active.id}") from exc
         raise
 
-
-def _sign_and_submit(engine, gateway, intent_id, outcome, body, price, size):
-    """签名并提交订单，把结果写回订单意图。结果不确定时记为 unknown，交给对账任务处理。"""
-    try:
-        signed = (
-            gateway.sign_fok(outcome, body.side, price, size)
-            if getattr(body, 'order_type', 'GTC') == 'FOK'
-            else gateway.sign(outcome, body.side, price, size)
-        )
-    except TradingError as exc:
-        save_result(engine, intent_id, 'rejected', exc.code, retry_after=exc.retry_after)
-        return
-    except Exception:
-        log.exception('order_sign_failed intent_id=%s', intent_id)
-        save_result(engine, intent_id, 'rejected', 'sign_failed')
-        return
-    try:
-        response = gateway.post(signed)
-        if getattr(response, 'ok', None) is True and re.fullmatch(
-            r'0x[0-9a-fA-F]{64}', str(getattr(response, 'order_id', ''))
-        ):
-            save_result(engine, intent_id, 'pending', order_id=str(response.order_id).lower())
-        elif getattr(response, 'ok', None) is False:
-            save_result(engine, intent_id, 'rejected', code=str(getattr(response, 'code', 'rejected'))[:80])
-        else:
-            save_result(engine, intent_id, 'unknown', 'response_unknown')
-    except Exception as exc:
-        log.exception('order_post_failed intent_id=%s', intent_id)
-        problem = restriction(exc)
-        if problem:
-            save_result(engine, intent_id, 'rejected', problem.code, retry_after=problem.retry_after)
-        else:
-            save_result(engine, intent_id, 'unknown', 'submission_unknown')
+    used_salt, result = adapter.sign_and_submit_order(
+        market_hash=market_hash,
+        base_token=inspection.base_token,
+        stake=stake,
+        decimals=inspection.base_token_decimals,
+        percentage_odds=pct,
+        expiry=expiry,
+        is_outcome_one=is_outcome_one,
+        time_in_force=data["time_in_force"],
+        client_order_id=str(intent_id),
+    )
+    save_result(
+        engine,
+        intent_id,
+        result.state,
+        code=result.error_code,
+        order_id=result.external_order_id,
+        filled_stake=result.filled_stake,
+        salt=used_salt,
+    )
+    return intent_id, True
 
 
-def execute(engine, settings, body, request_id: uuid.UUID, gateway_cls=Gateway):
-    data, price, size = normalize(body)
-    fp = fingerprint(data)
-    wallet = wallet_for(settings, body.wallet_id)
-    closing = getattr(body, 'order_type', None) == 'FOK'
+def cancel_intent(engine, settings: Settings, intent_id: uuid.UUID, adapter_cls=SxBetAdapter) -> dict:
     with Session(engine) as db:
-        existing = get_existing(db, body.wallet_id, request_id, fp)
-        if existing:
-            return existing.id, False
-    # 一步式提交不带令牌时，服务端在本次请求内直接核对实时盘口；带令牌时仍按旧流程校验，
-    # 保持与「预览 → 提交」旧客户端及既有测试的兼容。
-    token = decode_token(settings, body.preview_token) if getattr(body, 'preview_token', None) else None
-    # 读库、外部盘口核验、写单意图分属不同短事务：任何时刻最多占用一条数据库连接，
-    # 避免并发下单时外层连接未释放、内层 Session 申请第二条连接导致连接池自死锁。
-    with Session(engine) as db:
-        now = db_now(db)
-        if token and (
-            token.get('fingerprint') != fp
-            or type(token.get('expires_at')) is not int
-            or token['expires_at'] <= int(now.timestamp())
-        ):
-            raise TradingError('preview_stale', '预览已过期或订单参数改变')
-        verify_close_origin(db, body, size)
-        link, market, outcome = resolve(db, body, closing)
-        event = inspection_event(db, link, market, closing)
-    with gateway_cls(settings, wallet) as gateway:
-        context = gateway.inspect(market, outcome, body.side, price, size, event)
-        if not context.get('hash'):
-            raise TradingError('book_unavailable', '订单簿缺少有效版本标识')
-        if token and context['hash'] != token.get('book_hash'):
-            raise TradingError('preview_stale', '盘口变化，请重新预览')
-        intent_id, created = _record_intent(
-            engine, settings, body, wallet, request_id, fp, link, token, price, size, closing, context.get('balance')
+        intent = db.get(TradeIntent, intent_id)
+        if not intent:
+            raise TradingError("not_found", "订单不存在")
+        if intent.state not in ("pending", "partially_filled"):
+            raise TradingError("cannot_cancel", f"当前状态 ({intent.state}) 不支持撤单")
+        if not intent.external_order_id:
+            raise TradingError("cannot_cancel", "订单缺少外部订单号，无法撤单")
+        wallet = wallet_for(settings, intent.wallet_id)
+        ext_id = intent.external_order_id
+
+    adapter = adapter_cls(settings, wallet)
+    adapter.cancel_order(ext_id)
+    with Session(engine) as db, db.begin():
+        intent = db.scalar(select(TradeIntent).where(TradeIntent.id == intent_id).with_for_update())
+        if intent and intent.state in ("pending", "partially_filled"):
+            intent.cancel_state = "cancel_requested"
+            intent.updated_at = db_now(db)
+            db.add(TradeStateEvent(id=uuid.uuid4(), intent_id=intent.id, state=intent.state, code="cancel_requested"))
+    return {"id": str(intent_id), "cancel_state": "cancel_requested"}
+
+
+def prefetch_intents(db: Session, intents) -> dict:
+    intents = list(intents)
+    if not intents:
+        return {}
+    game_ids = {i.game_id for i in intents if i.game_id}
+    link_ids = {i.market_link_id for i in intents if i.market_link_id}
+    outcome_ids = {i.outcome_id for i in intents if i.outcome_id}
+    games = objects_by_id(db, Game, game_ids)
+    links = objects_by_id(db, MarketLink, link_ids)
+    markets = objects_by_id(db, SxMarket, {lk.market_id for lk in links.values()})
+    outcomes = objects_by_id(db, SxOutcome, outcome_ids)
+    teams = objects_by_id(
+        db, Team, {g.home_team_id for g in games.values()} | {g.away_team_id for g in games.values()}
+    )
+    bindings = (
+        {
+            b.game_id: b
+            for b in db.scalars(select(ResultBindingRequest).where(ResultBindingRequest.game_id.in_(game_ids)))
+        }
+        if game_ids
+        else {}
+    )
+    watches = (
+        {w.game_id: w for w in db.scalars(select(WatchedGame).where(WatchedGame.game_id.in_(game_ids)))}
+        if game_ids
+        else {}
+    )
+    watch_ids = {w.id for w in watches.values()}
+    jobs = (
+        {
+            j.watched_game_id: j
+            for j in db.scalars(select(Job).where(Job.watched_game_id.in_(watch_ids), Job.kind == "result_poll"))
+        }
+        if watch_ids
+        else {}
+    )
+    out = {}
+    for intent in intents:
+        link = links.get(intent.market_link_id) if intent.market_link_id else None
+        game = games.get(intent.game_id) if intent.game_id else None
+        watch = watches.get(intent.game_id) if intent.game_id else None
+        out[intent.id] = {
+            "game": game,
+            "link": link,
+            "market": markets.get(link.market_id) if link else None,
+            "outcome": outcomes.get(intent.outcome_id) if intent.outcome_id else None,
+            "home": teams.get(game.home_team_id) if game else None,
+            "away": teams.get(game.away_team_id) if game else None,
+            "binding": bindings.get(intent.game_id) if intent.game_id else None,
+            "watch": watch,
+            "job": jobs.get(watch.id) if watch else None,
+        }
+    return out
+
+
+def as_data(intent: TradeIntent, db: Session | None = None, fills=None, related=None) -> dict:
+    value = {
+        "id": str(intent.id),
+        "wallet_id": str(intent.wallet_id),
+        "wallet_address": intent.wallet_address,
+        "game_id": str(intent.game_id) if intent.game_id else None,
+        "market_link_id": str(intent.market_link_id) if intent.market_link_id else None,
+        "outcome_id": str(intent.outcome_id) if intent.outcome_id else None,
+        "market_hash": intent.market_hash,
+        "is_outcome_one": intent.is_outcome_one,
+        "order_mode": intent.order_mode,
+        "time_in_force": intent.time_in_force,
+        "base_token": intent.base_token,
+        "base_token_symbol": intent.base_token_symbol,
+        "base_token_decimals": intent.base_token_decimals,
+        "percentage_odds": str(intent.percentage_odds),
+        "implied_prob": canonical_decimal(intent.implied_prob),
+        "decimal_odds": canonical_decimal(intent.decimal_odds),
+        "stake_amount": canonical_decimal(intent.stake_amount),
+        "filled_stake": canonical_decimal(intent.filled_stake) if intent.filled_stake is not None else None,
+        "expected_payout": canonical_decimal(intent.expected_payout),
+        "expiry": intent.expiry,
+        "state": intent.state,
+        "settlement_outcome": intent.settlement_outcome,
+        "external_order_id": intent.external_order_id,
+        "cancel_state": intent.cancel_state,
+        "error_code": intent.error_code,
+        "created_at": intent.created_at.isoformat(),
+        "updated_at": intent.updated_at.isoformat(),
+        "can_cancel": intent.state in ("pending", "partially_filled") and bool(intent.external_order_id),
+    }
+    if db is not None:
+        if related is None and intent.game_id:
+            related = prefetch_intents(db, [intent]).get(intent.id, {})
+        related = related or {}
+        game = related.get("game")
+        market = related.get("market")
+        outcome = related.get("outcome")
+        home = related.get("home")
+        away = related.get("away")
+        binding = related.get("binding")
+        watch = related.get("watch")
+        job = related.get("job")
+        verified = bool(
+            game
+            and binding
+            and binding.state == "bound"
+            and game.status == "finished"
+            and game.home_score is not None
+            and game.away_score is not None
         )
-        if not created:
-            return intent_id, False
-        _sign_and_submit(engine, gateway, intent_id, outcome, body, price, size)
-        return intent_id, True
+        computed_outcome = intent.settlement_outcome
+        basis = "已结算" if computed_outcome else "外部赛果尚未绑定核实"
+        if game and market and outcome and verified:
+            auto_outcome, basis = judge_sx_outcome(
+                sport=game.sport,
+                market_category=market.market_category,
+                outcome_label=outcome.label,
+                outcome_one_name=market.outcome_one_name,
+                outcome_two_name=market.outcome_two_name,
+                is_outcome_one=intent.is_outcome_one,
+                line=market.line,
+                home=home.source_name if home else None,
+                away=away.source_name if away else None,
+                home_score=game.home_score,
+                away_score=game.away_score,
+            )
+            if not computed_outcome:
+                computed_outcome = auto_outcome
+        if fills is None:
+            fills = [
+                {
+                    "stake": f.stake,
+                    "implied_prob": f.implied_prob,
+                    "payout": f.payout,
+                    "status": f.status,
+                    "matched_at": f.matched_at,
+                }
+                for f in db.scalars(select(TradeFill).where(TradeFill.intent_id == intent.id))
+            ]
+        value.update(
+            {
+                "home": (home.name_zh or home.source_name) if home else None,
+                "away": (away.name_zh or away.source_name) if away else None,
+                "sport": game.sport if game else None,
+                "starts_at": game.starts_at.isoformat() if game else None,
+                "first_poll_at": watch.first_due_at.isoformat() if watch else None,
+                "next_poll_at": job.due_at.isoformat() if job and job.status == "pending" else None,
+                "market_question": market.question if market else intent.market_hash,
+                "market_category": market.market_category if market else None,
+                "outcome_label": outcome.label if outcome else ("Outcome 1" if intent.is_outcome_one else "Outcome 2"),
+                "game_finished": bool(game and game.status == "finished"),
+                "score_verified": verified,
+                "settlement_outcome": computed_outcome,
+                "result_basis": basis,
+                "pnl": single_pnl(
+                    state=intent.state,
+                    stake_amount=intent.stake_amount,
+                    filled_stake=intent.filled_stake,
+                    implied_prob=intent.implied_prob,
+                    settlement_outcome=computed_outcome,
+                    fills=fills,
+                    score_verified=verified,
+                    currency=intent.base_token_symbol,
+                ),
+            }
+        )
+    return value

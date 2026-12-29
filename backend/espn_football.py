@@ -9,9 +9,9 @@ from typing import Any
 
 import httpx
 
-from .gamma import normal
 from .result_binding import _team_names
 from .sports_sources import SourceError, SourceGame, SourceTeam, network_error_code, retry_delay, timestamp
+from .sxbet_markets import normalize_team_name as normal
 
 COMPETITION_TO_ESPN_SLUG = {
     '306': 'eng.1',

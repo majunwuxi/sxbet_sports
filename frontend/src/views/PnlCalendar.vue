@@ -54,7 +54,7 @@ const toneClass=(entry:any)=>{
 const signed=(value:string)=>value.startsWith('-')?'':(Number(value)>0?'+':'')
 const amount=(value:string)=>signed(value)+value
 
-const money=(value:string)=>value+' pUSD'
+const money=(value:string)=>value+' USDC'
 
 // 已结算与盈亏待核实是两件事：前者计入盈亏，后者只说明比赛已结算但金额无法核实。
 const settledText=(entry:any)=>{
@@ -115,7 +115,7 @@ onActivated(()=>{if(!activated){activated=true;return}void load()})
         <div>
           <span class="sr-only">DAILY P&L</span>
           <h1>每日盈亏日历</h1>
-          <details class="muted"><summary>统计口径 · 北京时间 12:00 切日 · pUSD</summary>归日按下单时间，北京时间 12:00 至次日 11:59 记为同一天。投入含未结算；盈亏只计入已结算且金额可严格核实的投注，已结算但盘口口径无法按比分推断的标为「盈亏待核实」，仅核算可确认的返奖与盈亏。已确认的买入成本计入投入。金额单位 pUSD。</details>
+          <details class="muted"><summary>统计口径 · 北京时间 12:00 切日 · USDC</summary>归日按下单时间，北京时间 12:00 至次日 11:59 记为同一天。投入含未结算；盈亏只计入已结算且金额可严格核实的投注。金额单位 USDC。</details>
         </div>
       </div>
       <p role="status" class="form-message">{{message}}</p>
@@ -129,7 +129,7 @@ onActivated(()=>{if(!activated){activated=true;return}void load()})
         <p v-if="summary" class="calendar-summary">
           <span>本月投入 <strong>{{money(summary.invested)}}</strong></span>
           <span>返奖 <strong>{{money(summary.returned)}}</strong></span>
-          <span>已结算盈亏 <strong>{{amount(summary.pnl)}} pUSD</strong></span>
+          <span>已结算盈亏 <strong>{{amount(summary.pnl)}} USDC</strong></span>
           <span v-if="summary.unpriced_count">盈亏待核实 {{summary.unpriced_count}} 笔</span>
           <span v-if="summary.pending_count">待结算 {{summary.pending_count}} 笔</span>
         </p>
@@ -166,7 +166,7 @@ onActivated(()=>{if(!activated){activated=true;return}void load()})
 
       <section v-if="selectedDay()" class="welcome-card calendar-detail" aria-label="当日明细">
         <h2>{{selectedDay()!.day}} 明细</h2>
-        <p v-if="countedAmount(selectedDay()!)" class="muted">总计：投入 {{money(selectedDay()!.invested)}} · 返奖 {{money(selectedDay()!.returned)}} · 已结算盈亏 {{amount(selectedDay()!.pnl)}} pUSD</p>
+        <p v-if="countedAmount(selectedDay()!)" class="muted">总计：投入 {{money(selectedDay()!.invested)}} · 返奖 {{money(selectedDay()!.returned)}} · 已结算盈亏 {{amount(selectedDay()!.pnl)}} USDC</p>
         <p v-else class="muted">当日投注盈亏均待核实，投入与盈亏不计入合计。</p>
         <p v-if="selectedDay()!.unpriced_count" class="check-line tone-info">
           当日有 {{selectedDay()!.unpriced_count}} 笔已结算但盈亏待核实：比赛已结束且赛果已确认，但该盘口口径无法按比分严格推断，只统计可核实的盈亏，已确认的成交成本计入投入。
@@ -194,7 +194,7 @@ onActivated(()=>{if(!activated){activated=true;return}void load()})
           <article v-for="row in selectedDay()!.by_sport" :key="row.sport" class="market-card calendar-sport-row">
             <header>
               <h3>{{row.name}}</h3>
-              <span v-if="countedAmount(row)" class="pnl-badge" :class="'pnl-'+row.tone">{{signed(row.pnl)}}{{row.pnl}} pUSD</span>
+              <span v-if="countedAmount(row)" class="pnl-badge" :class="'pnl-'+row.tone">{{signed(row.pnl)}}{{row.pnl}} USDC</span>
               <span v-else class="pnl-badge pnl-unpriced">盈亏待核实</span>
             </header>
             <p v-if="countedAmount(row)">

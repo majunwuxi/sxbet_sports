@@ -1,18 +1,18 @@
-# PolySports 最终验收记录
+# SXBet Sports 最终验收记录
 
-验收日期：2026-11-14。范围为独立 PolySports 应用；以下交易及赛事上游均使用明确标识的模拟数据，未发送真实资金订单。
+验收日期：2026-12-29。范围为独立 **SXBet Sports (OBv3)** 应用；以下交易及赛事上游均使用模拟数据或公开只读元数据验证，未发送真实资金订单。
 
 ## 已执行
 
-- PolySports 后端与临时 PostgreSQL：`uv run --locked pytest -q`，110 项通过。测试数据库仅绑定本机，包含迁移、任务、交易意图、备份与恢复等集成检查。
-- 前端：`npm test` 3 项通过，`npm run build` 成功；`npm run test:browser` 使用本机 Edge，模拟 API，在 1440×900 和 390×844 视口通过。
-- Ubuntu 24.04 隔离部署验收（独立分仓前 CI 历史记录）：数据库迁移、systemd API/worker 启动与任务重启、备份及空库恢复、Nginx 和自签名 HTTPS 检查通过，对应验收脚本见 [deploy/tests/linux-ci.sh](deploy/tests/linux-ci.sh)。
-- `openspec validate build-polysports --strict --no-interactive` 通过；该校验不替代应用测试。
+- **后端静态检查**：`uv run --locked ruff check backend tests` → 全部通过（`All checks passed!`）。
+- **后端单元测试**：`uv run --locked pytest -q` → 76 项全部通过（覆盖 EIP-712 8 字段签名往返、阶梯赔率取整、足球/NBA 市场过滤、Maker/Taker 下单校验、预览令牌、风控时段窗口、Adapter 下单/撤单、胜/负/走盘/无效盈亏与赛果核验、Fernet SMTP 加密、日志脱敏等）。
+- **前端单元测试**：`cd frontend && npm test` → 4 个测试文件 / 14 项全部通过（含 `comboDraft` 与 `subscribeSxBook` Centrifugo WS 握手、心跳与盘口解析）。
+- **前端类型检查与生产构建**：`cd frontend && npm run build`（`vue-tsc --noEmit && vite build`）→ 构建通过。
+- **SX Bet 公开元数据核验**：已从目标 VPS 实测 `GET https://api.sx.bet/metadata/obv3`，返回 `"status": "success"`、`chainId: 4162`、`OBv3 Escrow` 与 `USDC` 配置一致。
 
 ## 仍需在目标环境核验
 
-- API-Football 和 BallDontLie 的真实密钥、套餐、覆盖范围及只读同步；未提供凭据，未在本次验收中验证。
-- 实际 Polymarket 钱包、地区、余额、授权、Builder/Combo 权限、报价及真实资金交易；自动测试的模拟结果不证明上述能力在真实账户可用。
-- 目标 VPS 的安装、域名、正式 TLS 证书、密钥配置、运维和恢复。操作步骤见 [DEPLOY.md](DEPLOY.md)，隔离 CI 不代表目标服务器已部署。
-
-Python 测试存在上游依赖弃用提示。前端生产依赖审计未报告漏洞；此前完整开发依赖审计报告 4 项中等风险，部署前应重新检查。
+- 目标 VPS 出口 IP 所属国家/地区核验，以及带真实 `x-sx-api-key` 访问 `GET /user/realtime-token-v3/api-key` 等鉴权接口不会触发地区限制（403/451）。
+- 真实 SX Rollup (`chainId=4162`) 钱包私钥、USDC 余额、OBv3 Escrow 授权、实盘 Maker/Taker 下单、撤单及串关（Parlay RFQ）成交。
+- API-Football / BallDontLie 真实密钥（如需使用）及赛果绑定核验；足球赛果默认支持 ESPN 无密钥查询。
+- 正式 PostgreSQL 空库迁移（`alembic upgrade head`）、管理员初始化、Nginx HTTPS（`deploy/nginx/sxbet.conf`）、systemd 服务安装与备份恢复演练，步骤见 [DEPLOY.md](DEPLOY.md)。

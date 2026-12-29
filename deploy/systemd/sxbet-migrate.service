@@ -1,0 +1,13 @@
+[Unit]
+Description=SXBet Sports Database Migration
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=sxbet
+Group=sxbet
+WorkingDirectory=/opt/sxbet-src/sxbet_sports
+LoadCredential=sxbet.env:/etc/sxbet/sxbet.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/sxbet-src/sxbet_sports/.venv/bin/alembic upgrade head

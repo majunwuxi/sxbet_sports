@@ -8,7 +8,6 @@ import hmac
 import html
 import logging
 import re
-import secrets
 import smtplib
 import ssl
 import threading
@@ -20,32 +19,33 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from zoneinfo import ZoneInfo
 
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
 
 from .models import AuditEvent, EmailNotificationSettings
 
-logger = logging.getLogger('polysports.email')
+logger = logging.getLogger('sxbet.email')
 
-ORDER_EMAIL_SUBJECT = '就在刚刚，我在polymarket投注了我关注的比赛赛事！'
+ORDER_EMAIL_SUBJECT = 'SXBet Sports 下单通知：已提交比赛投注'
 TEST_EMAIL_SUBJECT = '[测试] ' + ORDER_EMAIL_SUBJECT
 
 _TZ_UTC8 = ZoneInfo('Asia/Shanghai')
 _EMAIL_RE = re.compile(r'^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$')
-_VS_PREFIX_RE = re.compile(r'^[^:]*\bvs\.?\b[^:]*:\s*', re.IGNORECASE)
 _SECURITY_MODES = ('ssl', 'starttls', 'none')
 _SMTP_TIMEOUT_SECONDS = 15
 
 _SINGLE_STATE_LABELS = {
     'submitting': '提交中',
-    'pending': '已接受，待核对',
+    'pending': '已挂单，待成交',
     'partially_filled': '部分成交',
     'filled': '全部成交',
     'rejected': '已拒绝',
     'cancelled': '已撤单',
+    'expired': '已过期',
     'unknown': '结果未知',
 }
 
-_COMBO_STATE_LABELS = {
+_PARLAY_STATE_LABELS = {
     'requesting': '询价中',
     'quoted': '已报价，未确认成交',
     'accepting': '确认中',
@@ -75,56 +75,26 @@ class EmailRuntimeConfig:
     from_name: str | None
 
 
-def _derive_keys(auth_secret: str) -> tuple[bytes, bytes]:
-    root = auth_secret.encode('utf-8')
-    enc_key = hmac.new(root, b'polysports:email:enc:v1', hashlib.sha256).digest()
-    mac_key = hmac.new(root, b'polysports:email:mac:v1', hashlib.sha256).digest()
-    return enc_key, mac_key
-
-
-def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
-    chunks: list[bytes] = []
-    counter = 0
-    total = 0
-    while total < length:
-        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, 'big')).digest()
-        chunks.append(block)
-        total += len(block)
-        counter += 1
-    return b''.join(chunks)[:length]
+def _fernet_for(auth_secret: str) -> Fernet:
+    if not auth_secret:
+        raise ValueError('auth_secret must not be empty')
+    derived = hmac.new(auth_secret.encode('utf-8'), b'sxbet:email:fernet:v1', hashlib.sha256).digest()
+    return Fernet(base64.urlsafe_b64encode(derived))
 
 
 def encrypt_smtp_password(auth_secret: str, plaintext: str) -> str:
-    if not auth_secret:
-        raise ValueError('auth_secret must not be empty')
-    enc_key, mac_key = _derive_keys(auth_secret)
-    nonce = secrets.token_bytes(16)
-    raw = plaintext.encode('utf-8')
-    stream = _keystream(enc_key, nonce, len(raw))
-    ciphertext = bytes(a ^ b for a, b in zip(raw, stream, strict=True))
-    tag = hmac.new(mac_key, b'v1:' + nonce + ciphertext, hashlib.sha256).digest()
-    encoded = base64.urlsafe_b64encode(nonce + ciphertext + tag).decode('ascii').rstrip('=')
-    return 'v1:' + encoded
+    token = _fernet_for(auth_secret).encrypt(plaintext.encode('utf-8')).decode('ascii')
+    return 'fernet:' + token
 
 
 def decrypt_smtp_password(auth_secret: str, token: str) -> str:
-    if not token or not token.startswith('v1:'):
+    if not token or not token.startswith('fernet:'):
         raise ValueError('unsupported encrypted secret format')
-    enc_key, mac_key = _derive_keys(auth_secret)
-    payload_b64 = token[3:]
-    padded = payload_b64 + '=' * (-len(payload_b64) % 4)
-    raw = base64.urlsafe_b64decode(padded.encode('ascii'))
-    if len(raw) < 16 + 32:
-        raise ValueError('corrupted encrypted secret')
-    nonce = raw[:16]
-    tag = raw[-32:]
-    ciphertext = raw[16:-32]
-    expected_tag = hmac.new(mac_key, b'v1:' + nonce + ciphertext, hashlib.sha256).digest()
-    if not hmac.compare_digest(tag, expected_tag):
-        raise ValueError('secret authentication failed')
-    stream = _keystream(enc_key, nonce, len(ciphertext))
-    plaintext = bytes(a ^ b for a, b in zip(ciphertext, stream, strict=True))
-    return plaintext.decode('utf-8')
+    raw = token[7:].encode('ascii')
+    try:
+        return _fernet_for(auth_secret).decrypt(raw).decode('utf-8')
+    except InvalidToken as exc:
+        raise ValueError('secret authentication failed') from exc
 
 
 def _has_crlf(value: str) -> bool:
@@ -222,7 +192,7 @@ def public_email_settings(row: EmailNotificationSettings | None) -> dict:
             'smtp_username': '',
             'smtp_password_configured': False,
             'from_email': '',
-            'from_name': 'PolySports',
+            'from_name': 'SXBet Sports',
             'subject': ORDER_EMAIL_SUBJECT,
         }
     return {
@@ -234,7 +204,7 @@ def public_email_settings(row: EmailNotificationSettings | None) -> dict:
         'smtp_username': row.smtp_username or '',
         'smtp_password_configured': bool(row.smtp_password_enc),
         'from_email': row.from_email or '',
-        'from_name': row.from_name or 'PolySports',
+        'from_name': row.from_name or 'SXBet Sports',
         'subject': ORDER_EMAIL_SUBJECT,
     }
 
@@ -274,7 +244,7 @@ def load_email_settings(db, settings, *, require_enabled: bool = True) -> EmailR
         smtp_username=validated['smtp_username'],
         smtp_password=password,
         from_email=validated['effective_from'],
-        from_name=validated['from_name'] or 'PolySports',
+        from_name=validated['from_name'] or 'SXBet Sports',
     )
 
 
@@ -315,13 +285,6 @@ def sent_email_entity_ids(db, entity_type: str, entity_ids: list[uuid.UUID]) -> 
         .distinct()
     )
     return {row for row in rows if row is not None}
-
-
-def _short_question(question: object) -> str:
-    text = str(question or '').strip()
-    if not text:
-        return '未知市场'
-    return _VS_PREFIX_RE.sub('', text)
 
 
 def _format_utc8(value: object, empty: str = '暂无记录') -> str:
@@ -371,7 +334,7 @@ def _html_card(*, badge: str, title: str, rows: list[tuple[str, str]], legs: lis
         )
         legs_html = (
             '<div style="margin-top:14px;">'
-            '<div style="font-size:12px;font-weight:700;color:#486459;margin-bottom:6px;">组合明细</div>'
+            '<div style="font-size:12px;font-weight:700;color:#486459;margin-bottom:6px;">串关明细</div>'
             f'<ul style="list-style:none;margin:0;padding:0;">{items}</ul>'
             '</div>'
         )
@@ -391,35 +354,36 @@ def _html_card(*, badge: str, title: str, rows: list[tuple[str, str]], legs: lis
 
 
 def render_single_order_email(order: dict) -> tuple[str, str]:
-    side_label = '买入' if order.get('side') == 'BUY' else '卖出'
+    mode_label = 'Maker 挂单' if order.get('order_mode') == 'maker' else 'Taker 吃单'
     state_label = _SINGLE_STATE_LABELS.get(str(order.get('state') or ''), str(order.get('state') or '状态未知'))
-    title = f'{side_label} · {state_label}'
+    title = f'{mode_label} · {state_label}'
 
     if order.get('game_id'):
         matchup = f"{order.get('home') or '未知主队'} 对 {order.get('away') or '未知客队'}"
     else:
         matchup = '未关联赛事'
-    question = _short_question(order.get('market_question'))
+    question = str(order.get('market_question') or '未知盘口')
     outcome_label = str(order.get('outcome_label') or '未知选项')
+    symbol = str(order.get('base_token_symbol') or 'USDC')
     market_line = f'{matchup} · {question} · {outcome_label}'
 
-    limit_price = order.get('limit_price')
-    size = order.get('size')
-    matched_size = order.get('matched_size')
-    display_size = matched_size if matched_size is not None else size
-    summary_parts = [f'限价 {limit_price}', f'{display_size} 份']
-    p_dec = _decimal_str(limit_price)
-    s_dec = _decimal_str(size)
-    if p_dec is not None and s_dec is not None:
-        summary_parts.append(f'预计金额 {_trim_decimal((p_dec * s_dec).quantize(Decimal("0.0001")))} pUSD')
-    if matched_size is not None and str(matched_size) != str(size):
-        summary_parts.append(f'已成交 {matched_size} 份（委托 {size} 份）')
+    stake = order.get('stake_amount') or order.get('size')
+    filled_stake = order.get('filled_stake')
+    odds = order.get('decimal_odds')
+    payout = order.get('expected_payout')
+    summary_parts = [f'投注 {stake} {symbol}']
+    if odds:
+        summary_parts.append(f'赔率 {odds}')
+    if payout:
+        summary_parts.append(f'预计返还 {payout} {symbol}')
+    if filled_stake is not None and str(filled_stake) != str(stake):
+        summary_parts.append(f'已成交 {filled_stake} {symbol}')
     summary_line = ' · '.join(summary_parts)
 
     order_ref = str(order.get('external_order_id') or order.get('id') or '-')
     rows = [
         ('赛事与选项', market_line),
-        ('报价与份额', summary_line),
+        ('金额与赔率', summary_line),
         ('下单时间', _format_utc8(order.get('created_at'))),
         ('比赛开始', _format_utc8(order.get('starts_at'))),
         ('赛果轮询', _format_utc8(order.get('first_poll_at'), '未排期')),
@@ -431,74 +395,62 @@ def render_single_order_email(order: dict) -> tuple[str, str]:
         f'【单场交易卡片】{title}',
         *(f'{label}：{val}' for label, val in rows),
         '',
-        '来自 PolySports 工作台下单通知',
+        '来自 SXBet Sports 工作台下单通知',
     ]
     html_body = _html_card(
-        badge='POLYSPORTS · 单场交易卡片',
+        badge='SXBET SPORTS · 单场交易卡片',
         title=title,
         rows=rows,
-        footer='来自 PolySports 工作台下单通知（以交易记录与 Polymarket 最终对账为准）',
+        footer='来自 SXBet Sports 工作台下单通知（以交易记录与 SX Bet 最终对账为准）',
     )
     return '\n'.join(text_lines), html_body
 
 
-def render_combo_order_email(combo: dict) -> tuple[str, str]:
-    direction = combo.get('direction')
-    direction_label = '买入' if direction == 'BUY' else '卖出'
-    state_label = _COMBO_STATE_LABELS.get(str(combo.get('state') or ''), str(combo.get('state') or '状态未知'))
-    title = f'组合{direction_label} · {state_label}'
-
-    buy_summary = combo.get('buy_summary') if isinstance(combo.get('buy_summary'), dict) else None
-    if direction == 'BUY' and buy_summary and any(buy_summary.get(k) for k in ('cost', 'size', 'price')):
-        prefix = '约 ' if buy_summary.get('estimated') else ''
-        parts = []
-        if buy_summary.get('cost'):
-            parts.append(f"投入 {prefix}{buy_summary['cost']} pUSD")
-        if buy_summary.get('size'):
-            parts.append(f"份额 {buy_summary['size']} 份")
-        if buy_summary.get('price'):
-            parts.append(f"每份价格 {buy_summary['price']}")
-        amount_line = ' · '.join(parts)
-    else:
-        amount_line = f"委托数量/预算 {combo.get('quantity') or '-'}"
+def render_parlay_order_email(parlay: dict) -> tuple[str, str]:
+    state_label = _PARLAY_STATE_LABELS.get(str(parlay.get('state') or ''), str(parlay.get('state') or '状态未知'))
+    title = f'串关投注 · {state_label}'
+    symbol = str(parlay.get('base_token_symbol') or 'USDC')
+    parts = [f"本金 {parlay.get('stake_amount') or '-'} {symbol}"]
+    if parlay.get('quoted_decimal_odds'):
+        parts.append(f"综合赔率 {parlay['quoted_decimal_odds']}")
+    if parlay.get('expected_payout'):
+        parts.append(f"预计返还 {parlay['expected_payout']} {symbol}")
+    amount_line = ' · '.join(parts)
 
     leg_lines: list[str] = []
-    for idx, leg in enumerate(combo.get('legs') or [], 1):
+    for idx, leg in enumerate(parlay.get('legs') or [], 1):
         matchup = f"{leg.get('home') or '未知主队'} 对 {leg.get('away') or '未知客队'}"
-        question = _short_question(leg.get('market_question'))
+        question = str(leg.get('market_question') or '未知盘口')
         outcome_label = str(leg.get('outcome_label') or '未知选项')
-        parts = [f'{idx}. {matchup} · {question} · {outcome_label}']
-        if leg.get('reference_price'):
-            parts.append(f"参考价 {leg['reference_price']}")
+        item_parts = [f'{idx}. {matchup} · {question} · {outcome_label}']
         if leg.get('starts_at'):
-            parts.append(f"开赛 {_format_utc8(leg['starts_at'])}")
-        leg_lines.append(' · '.join(parts))
+            item_parts.append(f"开赛 {_format_utc8(leg['starts_at'])}")
+        leg_lines.append(' · '.join(item_parts))
 
-    rfq_ref = str(combo.get('external_rfq_id') or combo.get('id') or '-')
+    ref = str(parlay.get('parlay_market_hash') or parlay.get('id') or '-')
     rows = [
-        ('资金与份额', amount_line),
-        ('组合腿数', f"{combo.get('leg_count') or len(leg_lines)} 腿"),
-        ('下单时间', _format_utc8(combo.get('created_at'))),
-        ('成交确认时间', _format_utc8(combo.get('fill_confirmed_at'), '确认中/待对账')),
-        ('组合编号', rfq_ref),
+        ('本金与赔率', amount_line),
+        ('串关腿数', f"{parlay.get('leg_count') or len(leg_lines)} 腿"),
+        ('下单时间', _format_utc8(parlay.get('created_at'))),
+        ('串关编号', ref),
     ]
     text_lines = [
         ORDER_EMAIL_SUBJECT,
         '',
-        f'【组合交易卡片】{title}',
+        f'【串关交易卡片】{title}',
         *(f'{label}：{val}' for label, val in rows),
     ]
     if leg_lines:
-        text_lines.append('组合明细：')
+        text_lines.append('串关明细：')
         text_lines.extend(leg_lines)
-    text_lines.extend(['', '来自 PolySports 工作台下单通知'])
+    text_lines.extend(['', '来自 SXBet Sports 工作台下单通知'])
 
     html_body = _html_card(
-        badge='POLYSPORTS · 组合交易卡片',
+        badge='SXBET SPORTS · 串关交易卡片',
         title=title,
         rows=rows,
         legs=leg_lines,
-        footer='来自 PolySports 工作台下单通知（以交易记录与 Polymarket 最终对账为准）',
+        footer='来自 SXBet Sports 工作台下单通知（以交易记录与 SX Bet 最终对账为准）',
     )
     return '\n'.join(text_lines), html_body
 
@@ -506,22 +458,24 @@ def render_combo_order_email(combo: dict) -> tuple[str, str]:
 def render_test_email() -> tuple[str, str]:
     sample_order = {
         'id': '00000000-0000-0000-0000-000000000000',
-        'side': 'BUY',
-        'state': 'pending',
+        'order_mode': 'taker',
+        'state': 'filled',
         'game_id': 'sample',
         'home': '测试主队',
         'away': '测试客队',
-        'market_question': '测试主队 vs 测试客队: 测试主队获胜',
-        'outcome_label': 'Yes',
-        'limit_price': '0.52',
-        'size': '10',
+        'market_question': 'Moneyline',
+        'outcome_label': '测试主队',
+        'stake_amount': '10',
+        'decimal_odds': '1.9231',
+        'expected_payout': '19.231',
+        'base_token_symbol': 'USDC',
         'created_at': datetime.now(_TZ_UTC8).isoformat(),
         'starts_at': datetime.now(_TZ_UTC8).isoformat(),
         'first_poll_at': None,
         'external_order_id': 'TEST-EMAIL-CARD',
     }
     text_body, html_body = render_single_order_email(sample_order)
-    note = '这是一封来自 PolySports「工作台 / 系统管理」的测试邮件，用于验证发信服务与收件地址是否可用。'
+    note = '这是一封来自 SXBet Sports「工作台 / 系统管理」的测试邮件，用于验证发信服务与收件地址是否可用。'
     text_body = note + '\n\n' + text_body
     html_body = html_body.replace(
         '<div style="padding:18px 22px;">',
@@ -534,7 +488,7 @@ def render_test_email() -> tuple[str, str]:
 def send_email(config: EmailRuntimeConfig, *, subject: str, text_body: str, html_body: str) -> None:
     msg = EmailMessage()
     msg['Subject'] = subject
-    msg['From'] = formataddr((config.from_name or 'PolySports', config.from_email))
+    msg['From'] = formataddr((config.from_name or 'SXBet Sports', config.from_email))
     msg['To'] = ', '.join(config.recipients)
     msg.set_content(text_body, subtype='plain', charset='utf-8')
     msg.add_alternative(html_body, subtype='html', charset='utf-8')
@@ -588,7 +542,7 @@ def _dispatch_email_thread(
                     'order_email_audit_record_failed kind=%s id=%s error=%s', kind, target_id, type(exc).__name__
                 )
 
-    thread = threading.Thread(target=_worker, name=f'polysports-email-{kind}', daemon=True)
+    thread = threading.Thread(target=_worker, name=f'sxbet-email-{kind}', daemon=True)
     thread.start()
 
 
@@ -620,17 +574,17 @@ def notify_single_order_async(engine, settings, order_data: dict) -> bool:
     return True
 
 
-def notify_combo_order_async(engine, settings, combo_data: dict) -> bool:
+def notify_parlay_order_async(engine, settings, parlay_data: dict) -> bool:
     config = _load_runtime_config_safely(engine, settings)
     if config is None:
         return False
-    text_body, html_body = render_combo_order_email(combo_data)
+    text_body, html_body = render_parlay_order_email(parlay_data)
     _dispatch_email_thread(
         engine,
         config,
-        kind='combo',
-        entity_type='combo_rfq',
-        target_id=combo_data.get('id'),
+        kind='parlay',
+        entity_type='parlay_request',
+        target_id=parlay_data.get('id'),
         text_body=text_body,
         html_body=html_body,
     )

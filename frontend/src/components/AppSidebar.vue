@@ -28,11 +28,11 @@ watch(() => route.fullPath, syncComboCount)
 
 <template>
   <header class="mobile-header">
-    <div class="brand"><span class="brand-mark">P</span> PolySports</div>
+    <div class="brand"><span class="brand-mark">S</span> SXBet Sports</div>
     <button class="menu-button" :aria-expanded="open" aria-controls="primary-nav" @click="emit('toggle')">菜单</button>
   </header>
   <aside id="primary-nav" class="sidebar" :class="{ open }">
-    <div class="brand sidebar-brand"><span class="brand-mark">P</span> PolySports</div>
+    <div class="brand sidebar-brand"><span class="brand-mark">S</span> SXBet Sports</div>
     <nav class="sidebar-nav" aria-label="主导航">
       <div class="nav-group" role="group" aria-label="工作台">
         <p class="nav-label">工作台</p>
@@ -74,7 +74,7 @@ watch(() => route.fullPath, syncComboCount)
             <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
               <path d="M9 1.5L3.5 9H8l-1 5.5L12.5 7H8z" stroke-linejoin="round" />
             </svg>
-            快速组合
+            快速串关
           </span>
         </RouterLink>
         <RouterLink to="/combos">
@@ -83,7 +83,7 @@ watch(() => route.fullPath, syncComboCount)
               <path d="M2.5 5L8 2l5.5 3L8 8 2.5 5z" stroke-linejoin="round" />
               <path d="M2.5 8.5L8 11.5l5.5-3M2.5 11.5L8 14.5l5.5-3" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
-            组合交易
+            串关交易
           </span>
           <span v-if="comboCount > 0" class="nav-badge" :aria-label="`已选 ${comboCount} 腿`">{{ comboCount }}</span>
         </RouterLink>

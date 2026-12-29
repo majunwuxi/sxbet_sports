@@ -9,8 +9,8 @@ const metrics = computed(() => {
   const summary = props.summary
   return [
     { label: '份额总额', value: summary?.size ? summary.size + ' 份' : '待核实' },
-    { label: '买入价格', value: summary?.price ? summary.price + ' pUSD/份' : '待核实' },
-    { label: '买入金额', value: summary?.cost ? (summary.estimated ? '约' : '') + summary.cost + ' pUSD' : '待核实' },
+    { label: '买入价格', value: summary?.price ? summary.price + ' USDC' : '待核实' },
+    { label: '买入金额', value: summary?.cost ? (summary.estimated ? '约' : '') + summary.cost + ' USDC' : '待核实' },
   ]
 })
 </script>

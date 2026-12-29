@@ -213,7 +213,7 @@ def test_worker_polls_native_espn_football_binding_without_api_football(monkeypa
     watch = S(id=watch_id, game_id=game_id, state='active', first_due_at=now, last_checked_at=None, completed_at=None, updated_at=now)
     game = S(
         id=game_id,
-        provider='polymarket',
+        provider='sxbet',
         external_id='90111254',
         sport='football',
         starts_at=datetime(2026, 12, 13, 17, 0, tzinfo=UTC),
@@ -365,8 +365,8 @@ def test_request_binding_uses_espn_for_football_and_balldontlie_for_nba(monkeypa
             return self
 
     games = {
-        'f1': S(id='f1', provider='polymarket', sport='football'),
-        'n1': S(id='n1', provider='polymarket', sport='nba'),
+        'f1': S(id='f1', provider='sxbet', sport='football'),
+        'n1': S(id='n1', provider='sxbet', sport='nba'),
     }
 
     class _Db:

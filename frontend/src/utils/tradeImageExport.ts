@@ -136,7 +136,7 @@ export function normalizeTradeForImage(trade: any): ExportTradeItem {
       createdAtText,
       directionLabel: trade.side === 'SELL' ? '卖出' : '买入',
       typeBadge: '单场单关',
-      amountText: amountFormatted !== null ? `${amountFormatted} pUSD` : '待核实',
+      amountText: amountFormatted !== null ? `${amountFormatted} USDC` : '待核实',
       amountNumber: effectiveAmount,
       sharesText: sharesFormatted !== null ? `${sharesFormatted} 份` : '待核实',
       legCount: 1,
@@ -202,7 +202,7 @@ export function normalizeTradeForImage(trade: any): ExportTradeItem {
     createdAtText,
     directionLabel: trade?.direction === 'SELL' ? '卖出' : '买入',
     typeBadge: `组合 · ${legCount}串1`,
-    amountText: amountFormatted !== null ? `${estimated ? '约 ' : ''}${amountFormatted} pUSD` : '待核实',
+    amountText: amountFormatted !== null ? `${estimated ? '约 ' : ''}${amountFormatted} USDC` : '待核实',
     amountNumber: amountNum,
     sharesText: sharesFormatted !== null ? `${sharesFormatted} 份` : '待核实',
     legCount,
@@ -320,7 +320,7 @@ function wrapText(
 
 function formatTotalAmount(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return '待核实'
-  return `${value.toFixed(2).replace(/\.?0+$/, '')} pUSD`
+  return `${value.toFixed(2).replace(/\.?0+$/, '')} USDC`
 }
 
 interface MeasuredLeg {
@@ -737,7 +737,7 @@ export function renderTradePageCanvas(
   ctx.fillStyle = '#4e6b5e'
   ctx.textAlign = 'left'
   ctx.fillText(
-    `PolySports · 交易记录导出（每图 ≥ ${MIN_LEGS_PER_PAGE} 场 / 组合不拆分）`,
+    `SXBet Sports · 交易记录导出（每图 ≥ ${MIN_LEGS_PER_PAGE} 场 / 串关不拆分）`,
     POSTER_X + CONTENT_PAD_X,
     footerY + FOOTER_H / 2,
   )
@@ -779,8 +779,8 @@ export function renderTradePagesToPngs(
     const dataUrl = canvas.toDataURL('image/png')
     const filename =
       page.pageCount > 1
-        ? `polysports-trades-${meta.date}-p${page.pageIndex}.png`
-        : `polysports-trades-${meta.date}.png`
+        ? `sxbet-trades-${meta.date}-p${page.pageIndex}.png`
+        : `sxbet-trades-${meta.date}.png`
     return { page, dataUrl, filename }
   })
 }

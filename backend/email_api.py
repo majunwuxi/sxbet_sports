@@ -22,15 +22,15 @@ from .email_notifications import (
     load_email_settings,
     public_email_settings,
     record_order_email_sent,
-    render_combo_order_email,
+    render_parlay_order_email,
     render_single_order_email,
     render_test_email,
     send_email,
     validate_email_config,
 )
-from .models import AuditEvent, ComboRFQ, EmailNotificationSettings, TradeIntent
+from .models import AuditEvent, EmailNotificationSettings, ParlayRequest, TradeIntent
 
-logger = logging.getLogger('polysports.email_api')
+logger = logging.getLogger('sxbet.email_api')
 
 router = APIRouter(prefix='/api/v1')
 
@@ -78,7 +78,7 @@ def save_email_notification_settings(request: Request, body: EmailNotificationSe
 
     auth_secret = request.app.state.settings.auth_secret.get_secret_value()
     with Session(request.app.state.engine) as db, db.begin():
-        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('polysports:email-notification-settings', 0))"))
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('sxbet:email-notification-settings', 0))"))
         existing = db.get(EmailNotificationSettings, 1)
         if body.clear_smtp_password:
             encrypted_password = None
@@ -300,16 +300,16 @@ def send_single_order_email(request: Request, intent_id: uuid.UUID):
     )
 
 
-@router.post('/combo-rfqs/{combo_id}/send-email')
-def send_combo_order_email(request: Request, combo_id: uuid.UUID):
-    from .combo_api import combo_data_one
+@router.post('/parlays/{parlay_id}/send-email')
+def send_parlay_order_email(request: Request, parlay_id: uuid.UUID):
+    from .parlay_service import parlay_data
 
     return _send_manual_order_email(
         request,
-        entity_type='combo_rfq',
-        entity_id=combo_id,
-        model_cls=ComboRFQ,
-        missing_msg='组合订单不存在',
-        serialize_fn=combo_data_one,
-        render_fn=render_combo_order_email,
+        entity_type='parlay_request',
+        entity_id=parlay_id,
+        model_cls=ParlayRequest,
+        missing_msg='串关订单不存在',
+        serialize_fn=parlay_data,
+        render_fn=render_parlay_order_email,
     )

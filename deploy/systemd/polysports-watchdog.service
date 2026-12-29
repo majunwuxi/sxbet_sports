@@ -1,6 +1,0 @@
-[Unit]
-Description=PolySports watchdog (probe and revive)
-
-[Service]
-Type=oneshot
-ExecStart=/opt/polysports-src/polysports/deploy/scripts/watchdog.sh

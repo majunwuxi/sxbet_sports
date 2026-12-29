@@ -1,10 +1,12 @@
 """以下全部是模拟数据；不连接真实体育数据来源。"""
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
+
 import httpx
 import pytest
+
 from backend.sports_sources import SourceError, fetch_game, fetch_schedule
 
-START=datetime(2026,1,1,12,tzinfo=timezone.utc)
+START=datetime(2026,1,1,12,tzinfo=UTC)
 
 
 def mock_football(ident=1, when='2026-01-01T13:00:00+00:00', status='NS'):
@@ -57,7 +59,8 @@ def test_nba_cursor_and_no_fabricated_scores():
 @pytest.mark.parametrize('response,code',[(httpx.Response(401),'http_401'),(httpx.Response(403),'http_403'),(httpx.Response(429),'http_429'),(httpx.Response(200,json={'errors':{'unknown':'bad'},'paging':{'current':1,'total':1},'response':[]}), 'provider_error'),(httpx.Response(200,json={'errors':[],'response':[]}), 'invalid_pagination')])
 def test_source_errors_are_safe(response,code):
     with httpx.Client(transport=httpx.MockTransport(lambda req:response)) as client:
-        with pytest.raises(SourceError,match=code): fetch_schedule('api_football','mock-secret-key',START,client)
+        with pytest.raises(SourceError,match=code):
+            fetch_schedule('api_football','mock-secret-key',START,client)
 
 
 @pytest.mark.parametrize('key,code',[
@@ -91,18 +94,22 @@ def test_later_page_failure_and_repeated_cursor_fail():
         count+=1
         return httpx.Response(200,json={'data':[mock_nba(count)],'meta':{'next_cursor':4}})
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(SourceError,match='pagination_loop'): fetch_schedule('balldontlie','mock-key',START,client)
+        with pytest.raises(SourceError,match='pagination_loop'):
+            fetch_schedule('balldontlie','mock-key',START,client)
     assert count==2
 
 
 def test_timeout_empty_and_invalid_fields():
     with httpx.Client(transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(httpx.ReadTimeout('mock')))) as client:
-        with pytest.raises(SourceError,match='timeout'): fetch_schedule('balldontlie','mock-key',START,client)
+        with pytest.raises(SourceError,match='timeout'):
+            fetch_schedule('balldontlie','mock-key',START,client)
     with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200,json={'data':[],'meta':{}}))) as client:
         assert fetch_schedule('balldontlie','mock-key',START,client)==([],1,0)
-    row=mock_nba(); row['datetime']='2026-01-01'
+    row=mock_nba()
+    row['datetime']='2026-01-01'
     with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200,json={'data':[row],'meta':{}}))) as client:
-        with pytest.raises(SourceError,match='invalid_datetime'): fetch_schedule('balldontlie','mock-key',START,client)
+        with pytest.raises(SourceError,match='invalid_datetime'):
+            fetch_schedule('balldontlie','mock-key',START,client)
 
 
 def test_inconsistent_football_page_count_is_failure():

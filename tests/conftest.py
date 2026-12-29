@@ -14,7 +14,8 @@ def wipe_tables(engine):
     """
     with engine.begin() as conn:
         names=[name for name in inspect(conn).get_table_names() if name!='alembic_version']
-        if names: conn.execute(text('TRUNCATE '+', '.join(names)+' CASCADE'))
+        if names:
+            conn.execute(text('TRUNCATE '+', '.join(names)+' CASCADE'))
 
 
 def _loopback(host):

@@ -7,7 +7,7 @@ import { formatDateTime } from '../utils/format'
 import AppSidebar from '../components/AppSidebar.vue'
 import AppTopbar from '../components/AppTopbar.vue'
 
-type Schedule = { sport: 'football' | 'nba'; provider: 'polymarket' | 'balldontlie'; utc_time: string; enabled: boolean }
+type Schedule = { sport: 'football' | 'nba'; provider: 'sxbet' | 'balldontlie'; utc_time: string; enabled: boolean }
 type Job = {
   id: string
   kind: string
@@ -180,7 +180,7 @@ async function load() {
 }
 
 function add(sport: 'football' | 'nba') {
-  items.value.push({ sport, provider: 'polymarket', utc_time: '12:00', enabled: true })
+  items.value.push({ sport, provider: 'sxbet', utc_time: '12:00', enabled: true })
 }
 
 const enqueueBusy = ref(false)
@@ -237,7 +237,7 @@ async function showRuns(job: Job) {
   }
 }
 
-const emailDefaultSubject = '就在刚刚，我在polymarket投注了我关注的比赛赛事！'
+const emailDefaultSubject = 'SXBet Sports 下单通知：已提交比赛投注'
 const emailPresets: Record<string, { host: string; port: number; security: 'ssl' | 'starttls' | 'none' }> = {
   gmail: { host: 'smtp.gmail.com', port: 465, security: 'ssl' },
   qq: { host: 'smtp.qq.com', port: 465, security: 'ssl' },
@@ -255,7 +255,7 @@ const emailForm = ref({
   smtp_password: '',
   clear_smtp_password: false,
   from_email: '',
-  from_name: 'PolySports',
+  from_name: 'SXBet Sports',
   smtp_password_configured: false,
   subject: emailDefaultSubject,
 })
@@ -316,7 +316,7 @@ async function loadEmailNotification() {
       smtp_password: '',
       clear_smtp_password: false,
       from_email: data?.from_email ?? '',
-      from_name: data?.from_name ?? 'PolySports',
+      from_name: data?.from_name ?? 'SXBet Sports',
       smtp_password_configured: Boolean(data?.smtp_password_configured),
       subject: data?.subject || emailDefaultSubject,
     }
@@ -453,15 +453,15 @@ onActivated(() => {
                 <input id="trade-limit-percent" v-model="limits.percent" inputmode="decimal" placeholder="6">
               </div>
               <div>
-                <label for="trade-limit-floor">单笔上限最低值（pUSD）</label>
+                <label for="trade-limit-floor">单笔上限最低值（USDC）</label>
                 <input id="trade-limit-floor" v-model="limits.floor" inputmode="decimal" required>
               </div>
               <div>
-                <label for="trade-limit-afternoon">每钱包时段上限 · 北京时间 12:00~23:59（pUSD，留空关闭）</label>
+                <label for="trade-limit-afternoon">每钱包时段上限 · 北京时间 12:00~23:59（USDC，留空关闭）</label>
                 <input id="trade-limit-afternoon" v-model="limits.afternoon" inputmode="decimal" placeholder="留空不限">
               </div>
               <div>
-                <label for="trade-limit-morning">每钱包时段上限 · 北京时间 00:00~11:59（pUSD，留空关闭）</label>
+                <label for="trade-limit-morning">每钱包时段上限 · 北京时间 00:00~11:59（USDC，留空关闭）</label>
                 <input id="trade-limit-morning" v-model="limits.morning" inputmode="decimal" placeholder="留空不限">
               </div>
             </div>
@@ -477,7 +477,7 @@ onActivated(() => {
         <section class="welcome-card sys-card">
           <h2>每日同步计划</h2>
           <p class="sys-desc">
-            足球和 NBA 赛程使用 Polymarket；每一行表示一个同步时间，默认每天两次。每种运动至少保留一个启用时间，修改仅影响未来尚未领取的任务。
+            足球和 NBA 赛程使用 SX Bet；每一行表示一个同步时间，默认每天两次。每种运动至少保留一个启用时间，修改仅影响未来尚未领取的任务。
           </p>
           <div class="sys-schedule-list">
             <div v-for="(item, index) in items" :key="index" class="schedule-row sys-schedule-row">
@@ -500,10 +500,10 @@ onActivated(() => {
           <h2>服务配置状态</h2>
           <div v-if="system?.configuration" class="sys-kv-list">
             <p>
-              足球赛程来源：Polymarket（无需密钥） · 赛果数据源：<strong>ESPN（无需密钥）</strong>
+              足球赛程来源：SX Bet（无需密钥） · 赛果数据源：<strong>ESPN（无需密钥）</strong>
             </p>
             <p>
-              NBA 赛程来源：Polymarket · BallDontLie 赛果绑定密钥：<strong>{{
+              NBA 赛程来源：SX Bet · BallDontLie 赛果绑定密钥：<strong>{{
                 system.configuration.nba_key_configured ? '已配置' : '未配置'
               }}</strong>
             </p>
@@ -730,7 +730,7 @@ onActivated(() => {
             </div>
             <div>
               <label for="email-from-name">发件人名称</label>
-              <input id="email-from-name" v-model="emailForm.from_name" type="text" placeholder="PolySports">
+              <input id="email-from-name" v-model="emailForm.from_name" type="text" placeholder="SXBet Sports">
             </div>
           </div>
           <div class="sys-btn-row sys-card-foot">

@@ -18,14 +18,12 @@ class WalletConfig(BaseModel):
     label: str = Field(min_length=1, max_length=100)
     wallet_address: str
     signer_address: str
-    wallet_type: Literal['EOA', 'POLY_PROXY', 'GNOSIS_SAFE', 'DEPOSIT_WALLET']
+    wallet_type: Literal['EOA', 'SX_PROXY'] = 'SX_PROXY'
     credential_ref: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,64}$')
 
     @field_validator('wallet_address', 'signer_address')
     @classmethod
     def validate_address(cls, value: str) -> str:
-        import re
-
         if not re.fullmatch(r'0x[0-9a-fA-F]{40}', value):
             raise ValueError('invalid wallet address')
         return value.lower()
@@ -34,43 +32,12 @@ class WalletConfig(BaseModel):
 class WalletSecrets(BaseModel):
     model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
     private_key: SecretStr
-    clob_api_key: SecretStr | None = None
-    clob_api_secret: SecretStr | None = None
-    clob_api_passphrase: SecretStr | None = None
-    builder_api_key: SecretStr | None = None
-    builder_api_secret: SecretStr | None = None
-    builder_api_passphrase: SecretStr | None = None
-    relayer_api_key: SecretStr | None = None
-    relayer_api_key_address: str | None = None
-
-    @model_validator(mode='after')
-    def complete_clob_credentials(self):
-        values = [
-            x.get_secret_value() if x else ''
-            for x in (self.clob_api_key, self.clob_api_secret, self.clob_api_passphrase)
-        ]
-        if any(values) and not all(values):
-            raise ValueError('CLOB credentials must all be set or all omitted')
-        builder = [
-            x.get_secret_value() if x else ''
-            for x in (self.builder_api_key, self.builder_api_secret, self.builder_api_passphrase)
-        ]
-        if any(builder) and not all(builder):
-            raise ValueError('Builder credentials must all be set or all omitted')
-        relayer = [
-            self.relayer_api_key.get_secret_value() if self.relayer_api_key else '',
-            self.relayer_api_key_address or '',
-        ]
-        if any(relayer) and not all(relayer):
-            raise ValueError('Relayer credentials must all be set or all omitted')
-        if self.relayer_api_key_address and not re.fullmatch(r'0x[0-9a-fA-F]{40}', self.relayer_api_key_address):
-            raise ValueError('invalid relayer API key address')
-        return self
+    sx_api_key: SecretStr
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_prefix="POLYSPORTS_", env_file=".env", extra="ignore", hide_input_in_errors=True
+        env_prefix="SXBET_", env_file=".env", extra="ignore", hide_input_in_errors=True
     )
     database_url: SecretStr
     environment: Literal["development", "test", "production"] = "development"
@@ -82,9 +49,12 @@ class Settings(BaseSettings):
     balldontlie_key: SecretStr | None = None
     wallets: list[WalletConfig] = Field(default_factory=list)
     wallet_credentials: dict[str, WalletSecrets] = Field(default_factory=dict, repr=False)
-    polygon_rpc_url: SecretStr | None = None
-    combo_execution_enabled: bool = False
-    redeem_execution_enabled: bool = False
+    sx_api_base_url: str = 'https://api.sx.bet'
+    sx_ws_url: str = 'wss://realtime.sx.bet/connection/websocket'
+    sx_rpc_url: SecretStr | None = None
+    sx_chain_id: int = 4162
+    sx_default_base_token: str = '0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b'
+    parlay_execution_enabled: bool = False
     order_limit_percent: Decimal | None = Field(default=None, gt=0, le=100, allow_inf_nan=False)
     order_limit_floor_usd: Decimal = Field(default=Decimal('1'), ge=0, allow_inf_nan=False)
     max_daily_usd: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -114,6 +84,21 @@ class Settings(BaseSettings):
             self.api_football_key.get_secret_value() if self.api_football_key else None,
             self.api_football_keys.get_secret_value() if self.api_football_keys else None,
         )
+
+    @field_validator("sx_default_base_token")
+    @classmethod
+    def validate_base_token(cls, value: str) -> str:
+        if not re.fullmatch(r'0x[0-9a-fA-F]{40}', value):
+            raise ValueError("sx_default_base_token must be a valid EVM address")
+        return value.lower()
+
+    @field_validator("sx_api_base_url")
+    @classmethod
+    def validate_sx_api_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme not in ("https", "http") or not parsed.hostname:
+            raise ValueError("sx_api_base_url must be a valid HTTP(S) URL")
+        return value.rstrip("/")
 
     @field_validator("auth_secret")
     @classmethod
@@ -169,7 +154,7 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     credential_dir = os.environ.get('CREDENTIALS_DIRECTORY')
     if credential_dir:
-        credential_file = Path(credential_dir) / 'polysports.env'
+        credential_file = Path(credential_dir) / 'sxbet.env'
         if not credential_file.is_file():
             raise RuntimeError('systemd 配置凭据缺失')
         return Settings(_env_file=credential_file)

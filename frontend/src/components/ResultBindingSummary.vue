@@ -70,7 +70,7 @@ const emit = defineEmits<{
         <template v-for="item in summary.items" :key="item.game_id">
           <article v-if="expanded === item.game_id" class="binding-row">
             <div class="binding-row-head"><strong>{{ item.home }} 对 {{ item.away }} · 选择候选</strong><span>{{ item.league || '联赛未知' }} · {{ formatDateTime(item.starts_at) }} UTC+8</span></div>
-            <p class="muted">Polymarket 来源 ID：{{ item.external_id }} · 必须选择与这场比赛对应的候选</p>
+            <p class="muted">SX Bet 来源 ID：{{ item.external_id }} · 必须选择与这场比赛对应的候选</p>
             <div class="binding-candidates">
               <div v-for="candidate in item.candidates" :key="candidate.id" class="binding-candidate">
                 <span>{{ candidate.home }} 对 {{ candidate.away }} · {{ formatDateTime(candidate.starts_at) }} UTC+8 · {{ candidate.league || '联赛未知' }}</span>

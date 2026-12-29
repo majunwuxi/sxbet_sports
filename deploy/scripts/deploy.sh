@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PolySports 生产部署脚本
+# SXBet Sports 生产部署脚本
 #
 # 为什么需要它：手工按 DEPLOY.md 的旧流程操作时，"先停服 → 再 git pull →
 # 再 uv sync / npm ci / npm run build → 最后启动"这一顺序会把后端停服窗口
@@ -17,7 +17,7 @@
 #   sudo deploy.sh build      # 只备份+拉码+构建，不停服不切换
 #
 # 可选环境变量:
-#   POLYSPORTS_DOMAIN=... 健康检查用的域名；默认从 /etc/nginx/sites-available/polysports
+#   SXBET_DOMAIN=... 健康检查用的域名；默认从 /etc/nginx/sites-available/sxbet
 #                         的 server_name 自动读取
 #   SKIP_BACKUP=1         跳过数据库备份
 #   SKIP_BUILD=1          跳过 uv sync 与前端构建（仅切配置+重启）
@@ -28,29 +28,29 @@
 
 set -Eeuo pipefail
 
-REPO_DIR=${POLYSPORTS_REPO_DIR:-/opt/polysports-src}
-if [ -d "$REPO_DIR/polysports/.git" ]; then
-  REPO_DIR="$REPO_DIR/polysports"
+REPO_DIR=${SXBET_REPO_DIR:-/opt/sxbet-src}
+if [ -d "$REPO_DIR/sxbet/.git" ]; then
+  REPO_DIR="$REPO_DIR/sxbet"
   APP_DIR="$REPO_DIR"
-elif [ -d "$REPO_DIR/polysports" ]; then
-  APP_DIR="$REPO_DIR/polysports"
+elif [ -d "$REPO_DIR/sxbet" ]; then
+  APP_DIR="$REPO_DIR/sxbet"
 else
   APP_DIR="$REPO_DIR"
 fi
 FRONTEND_DIR=$APP_DIR/frontend
 DIST_LIVE=$FRONTEND_DIR/dist
-BUILD_ROOT=${POLYSPORTS_BUILD_ROOT:-/opt/polysports-build}
+BUILD_ROOT=${SXBET_BUILD_ROOT:-/opt/sxbet-build}
 DIST_NEXT=$BUILD_ROOT/dist-next
 DIST_OLD=$BUILD_ROOT/dist-old
-NGINX_SITE=/etc/nginx/sites-available/polysports
-NGINX_TEMPLATE=$APP_DIR/deploy/nginx/polysports.conf
-UV_BIN=/opt/polysports-tools/bin/uv
-NODE_BIN_DIR=/opt/polysports-node/bin
-LOCK_FILE=/run/lock/polysports-deploy.lock
+NGINX_SITE=/etc/nginx/sites-available/sxbet
+NGINX_TEMPLATE=$APP_DIR/deploy/nginx/sxbet.conf
+UV_BIN=/opt/sxbet-tools/bin/uv
+NODE_BIN_DIR=/opt/sxbet-node/bin
+LOCK_FILE=/run/lock/sxbet-deploy.lock
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 
 # 域名不在仓库里硬编码：默认从已安装的 Nginx 站点配置读取
-DOMAIN=${POLYSPORTS_DOMAIN:-}
+DOMAIN=${SXBET_DOMAIN:-}
 if [ -z "$DOMAIN" ] && [ -r "$NGINX_SITE" ]; then
   DOMAIN=$(awk '/^[[:space:]]*server_name/ {print $2; exit}' "$NGINX_SITE" 2>/dev/null | tr -d ';')
 fi
@@ -68,7 +68,7 @@ die() { log "ERROR: $*"; exit 1; }
 
 require_root() { [ "$(id -u)" -eq 0 ] || die "请用 root 或 sudo 运行"; }
 validate_domain() {
-  [ -n "$DOMAIN" ] || die "无法确定域名，请设置 POLYSPORTS_DOMAIN"
+  [ -n "$DOMAIN" ] || die "无法确定域名，请设置 SXBET_DOMAIN"
   [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "域名格式无效：$DOMAIN"
 }
 
@@ -119,14 +119,14 @@ check_health() {
 # --------------------------------------------------------------- 重启服务
 # 必须"先 worker 后 api"，且分成两条独立命令：
 #   systemctl restart A B 会把两个单元当作一批作业交给 systemd 处理，叠加
-#   polysports-api 的 Requires=polysports-migrate.service 依赖链重算，实测
+#   sxbet-api 的 Requires=sxbet-migrate.service 依赖链重算，实测
 #   会让 api 在同一秒内被 stop/start 两次，白白拉长停服窗口。
 # 另：这里用 restart 而非 stop+start。systemctl stop 属于人为主动停止，
 #   Restart=on-failure/always 都不会把它拉起来，一旦中间某步失败，服务会
 #   长期停留在 stopped 状态（这正是本脚本要避免的故障模式）。
 restart_services() {
-  systemctl restart polysports-worker.service
-  systemctl restart polysports-api.service
+  systemctl restart sxbet-worker.service
+  systemctl restart sxbet-api.service
 }
 
 # ------------------------------------------------------------------- 回滚
@@ -159,11 +159,11 @@ rollback() {
 
   if [ "$SERVICES_TOUCHED" = "1" ]; then
     log "重启服务"
-    systemctl restart polysports-migrate.service
+    systemctl restart sxbet-migrate.service
     restart_services
   fi
 
-  log "===== 回滚结束，请用 'systemctl status polysports-api' 确认 ====="
+  log "===== 回滚结束，请用 'systemctl status sxbet-api' 确认 ====="
 }
 
 on_error() {
@@ -213,8 +213,8 @@ if [ "${SKIP_BACKUP:-0}" = "1" ]; then
   log "SKIP_BACKUP=1，跳过备份"
 else
   log "执行数据库备份"
-  systemctl start polysports-backup.service
-  result=$(systemctl show polysports-backup.service -p Result --value)
+  systemctl start sxbet-backup.service
+  result=$(systemctl show sxbet-backup.service -p Result --value)
   [ "$result" = "success" ] || die "备份失败（Result=$result），中止部署"
   log "备份成功"
 fi
@@ -267,7 +267,7 @@ fi
 # 校验失败时坏配置不能留在磁盘：否则下次 nginx 重启或 certbot reload
 # 会把一次发版失误变成一颗定时炸弹。
 log "更新 nginx 配置"
-NGINX_BACKUP="/etc/nginx/sites-available/polysports.bak.$TS"
+NGINX_BACKUP="/etc/nginx/sites-available/sxbet.bak.$TS"
 cp -a "$NGINX_SITE" "$NGINX_BACKUP"
 install -m 0644 "$NGINX_TEMPLATE" "$NGINX_SITE"
 sed -i "s/sports\.example\.com/$DOMAIN/g" "$NGINX_SITE"
@@ -283,11 +283,11 @@ log "nginx 已 reload"
 
 # ---- 7. 数据库迁移 ----------------------------------------------------
 # 必须用 restart：start 对已 active(exited) 的 oneshot 是 no-op。
-# 且 polysports-api 依赖 polysports-migrate，迁移失败时 API 起不来，
+# 且 sxbet-api 依赖 sxbet-migrate，迁移失败时 API 起不来，
 # 所以这里必须显式校验 Result，不能只看 systemctl 的退出码。
 log "执行数据库迁移"
-systemctl restart polysports-migrate.service
-[ "$(systemctl show polysports-migrate.service -p Result --value)" = "success" ] \
+systemctl restart sxbet-migrate.service
+[ "$(systemctl show sxbet-migrate.service -p Result --value)" = "success" ] \
   || die "数据库迁移失败"
 
 # ---- 8. 切换期（最小停服窗口） ----------------------------------------

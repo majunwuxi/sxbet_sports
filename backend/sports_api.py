@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, select, text, tuple_
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -16,13 +16,13 @@ from sqlalchemy.orm import Session
 from . import auth
 from .models import (
     AuditEvent,
-    ComboLeg,
-    ComboRFQ,
     FootballDisplaySettings,
     Game,
     GameRevision,
     Job,
     League,
+    ParlayLeg,
+    ParlayRequest,
     ResultBindingRequest,
     SyncRun,
     Team,
@@ -30,8 +30,19 @@ from .models import (
     TradeIntent,
     WatchedGame,
 )
-from .polymarket_football import FOOTBALL_COMPETITIONS
 from .prefetch import objects_by_id
+
+FOOTBALL_COMPETITIONS: dict[str, str] = {
+    'epl': '英超',
+    'bundesliga': '德甲',
+    'serie_a': '意甲',
+    'la_liga': '西甲',
+    'ligue_1': '法甲',
+    'ucl': '欧冠',
+    'uel': '欧联',
+    'uecl': '欧协联',
+    'mls': 'MLS',
+}
 
 router = APIRouter(prefix='/api/v1')
 
@@ -172,35 +183,7 @@ def save_football_display(request: Request, body: FootballDisplayBody):
 
 
 def _wallet_combo_filled_game_ids(db: Session, ids: list[uuid.UUID], wallets: list[str]) -> set[uuid.UUID]:
-    if not ids or not wallets:
-        return set()
-    return set(
-        db.scalars(
-            text("""
-                SELECT DISTINCT g.id
-                FROM games g
-                WHERE g.id = ANY(CAST(:ids AS uuid[]))
-                  AND EXISTS (
-                      SELECT 1
-                      FROM wallet_combo_activity a
-                      CROSS JOIN LATERAL jsonb_array_elements(a.legs) leg
-                      WHERE a.wallet = ANY(CAST(:wallets AS text[]))
-                        AND (
-                            (g.provider = 'polymarket' AND g.external_id = leg->>'game')
-                            OR EXISTS (
-                                SELECT 1
-                                FROM market_links l
-                                JOIN poly_markets m ON m.id = l.market_id
-                                WHERE l.game_id = g.id
-                                  AND l.state = 'confirmed'
-                                  AND lower(m.condition_id) = lower(leg->>'condition')
-                            )
-                        )
-                  )
-            """),
-            {'ids': ids, 'wallets': wallets},
-        )
-    )
+    return set()
 
 
 @router.get('/games')
@@ -222,7 +205,7 @@ def games(
         return auth.error(request, 422, 'VALIDATION_ERROR', '时间范围必须包含时区且结束时间晚于开始时间')
     query = select(Game).where(Game.sport == sport, Game.starts_at >= start, Game.starts_at < end)
     if sport in ('football', 'nba') and upcoming:
-        query = query.where(Game.provider == 'polymarket', Game.market_available.is_(True))
+        query = query.where(Game.provider == 'sxbet', Game.market_available.is_(True))
     if status:
         query = query.where(Game.status == status)
     if watched is not None:
@@ -254,7 +237,7 @@ def games(
                 ]
                 query = query.where(
                     Game.league_id.in_(
-                        select(League.id).where(League.provider == 'polymarket', League.external_id.in_(league_ids))
+                        select(League.id).where(League.provider == 'sxbet', League.external_id.in_(league_ids))
                     )
                 )
         order = (Game.starts_at.desc(), Game.id.desc()) if not upcoming else (Game.starts_at, Game.id)
@@ -277,7 +260,7 @@ def games(
             set(
                 db.scalars(
                     select(TradeIntent.game_id)
-                    .where(TradeIntent.game_id.in_(ids), TradeIntent.matched_size > 0)
+                    .where(TradeIntent.game_id.in_(ids), TradeIntent.filled_stake > 0)
                     .distinct()
                 )
             )
@@ -287,15 +270,12 @@ def games(
         if ids:
             filled.update(
                 db.scalars(
-                    select(ComboLeg.game_id)
-                    .join(ComboRFQ, ComboRFQ.id == ComboLeg.rfq_id)
-                    .where(ComboLeg.game_id.in_(ids), ComboRFQ.state == 'confirmed')
+                    select(ParlayLeg.game_id)
+                    .join(ParlayRequest, ParlayRequest.id == ParlayLeg.parlay_id)
+                    .where(ParlayLeg.game_id.in_(ids), ParlayRequest.state == 'confirmed')
                     .distinct()
                 )
             )
-            settings = getattr(request.app.state, 'settings', None)
-            wallets = [wallet.wallet_address.lower() for wallet in (settings.wallets if settings else ())]
-            filled.update(_wallet_combo_filled_game_ids(db, ids, wallets))
         result = []
         detected = result_detected_at(db, ids)
         scheduled = result_check_at(db, ids)

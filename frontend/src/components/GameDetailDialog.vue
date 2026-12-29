@@ -37,7 +37,7 @@ const emit = defineEmits<{
   closed: []
 }>()
 
-const COMBO_KEY = 'polysports_combo_legs'
+const COMBO_KEY = 'sxbet_parlay_legs'
 
 const detail = ref<Record<string, any> | null>(null)
 const detailDialog = ref<HTMLDialogElement | null>(null)
@@ -149,7 +149,7 @@ async function loadMatchOrders(kind: 'single' | 'combo', gameId: string, request
     const query = new URLSearchParams({ game_id: gameId, limit: '20' })
     if (kind === 'combo') query.set('state', 'confirmed')
     if (append && cursor.value) query.set('cursor', cursor.value)
-    const result = await api((kind === 'single' ? '/trade-intents?' : '/combo-rfqs?') + query)
+    const result = await api((kind === 'single' ? '/trade-intents?' : '/parlays?') + query)
     if (request !== detailRequest) return
     if (!Array.isArray(result.items)) throw new Error('invalid response')
     const rows =
@@ -285,7 +285,7 @@ async function selectOutcome(event: any, market: any, outcome: any, index: strin
       link: data.market_link_id,
       outcome: data.outcome_id,
       reference: outcome.price == null ? undefined : String(outcome.price),
-      marketUrl: event.slug ? 'https://polymarket.com/event/' + encodeURIComponent(event.slug) : undefined,
+      marketUrl: 'https://sx.bet/',
     }
     await nextTick()
     if (orderSelection.value && !orderDialog.value?.open) orderDialog.value?.showModal()
@@ -578,14 +578,14 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
           </button>
         </p>
       </section>
-      <aside v-if="detail.provider === 'polymarket'" class="bet-notice">
+      <aside v-if="detail.provider === 'sxbet'" class="bet-notice">
         <div>
           <strong>下单说明</strong>
           <p>点击选项可单场下单，或点击“＋组合”加入组合单；订单确认后开始匹配外部赛果。</p>
         </div>
         <span>接受不等于成交</span>
       </aside>
-      <section class="market-panel" aria-label="Polymarket 市场信息">
+      <section class="market-panel" aria-label="SX Bet 市场信息">
         <div class="market-panel-heading">
           <div>
             <p class="eyebrow">POLYMARKET</p>
@@ -599,7 +599,7 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
         <p v-if="liveLoading" role="status" class="market-empty">正在查询市场…</p>
         <p v-else-if="liveError" role="alert" class="market-empty">{{ liveError }}</p>
         <template v-else-if="liveData">
-          <p v-if="!liveData.events.length" class="market-empty">未发现可核对的 Polymarket 市场。</p>
+          <p v-if="!liveData.events.length" class="market-empty">未发现可核对的 SX Bet 市场。</p>
           <section v-for="group in marketGroups" :key="group.type" class="classified-markets">
             <div class="market-category-heading">
               <h4>{{ group.label }}</h4>
@@ -611,11 +611,11 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
                 <strong>{{ event.title || '市场事件' }}</strong>
                 <a
                   v-if="event.slug"
-                  :href="'https://polymarket.com/event/' + encodeURIComponent(event.slug)"
+                  href="https://sx.bet/"
                   target="_blank"
                   rel="noopener noreferrer"
                 >
-                  在 Polymarket 查看 ↗
+                  在 SX Bet 查看 ↗
                 </a>
               </div>
               <div class="moneyline-grid">
@@ -645,7 +645,7 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
                         :disabled="
                           mappingBusy ||
                           event.read_only ||
-                          detail.provider !== 'polymarket' ||
+                          detail.provider !== 'sxbet' ||
                           liveData?.match_status !== 'source_identity' ||
                           market.closed !== false ||
                           market.accepting_orders !== true
@@ -659,7 +659,7 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
                         class="combo-add"
                         :disabled="
                           mappingBusy ||
-                          detail.provider !== 'polymarket' ||
+                          detail.provider !== 'sxbet' ||
                           liveData?.match_status !== 'source_identity' ||
                           market.closed !== false ||
                           market.accepting_orders !== true

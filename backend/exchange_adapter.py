@@ -1,0 +1,445 @@
+"""ExchangeAdapter abstraction and SX Bet OBv3 concrete implementation."""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Protocol
+
+from eth_account import Account
+from web3 import Web3
+
+from .config import Settings, WalletConfig, WalletSecrets
+from .sxbet_client import SxBetApiError, SxBetClient
+from .sxbet_signing import (
+    DEFAULT_LADDER_STEP_SIZE,
+    SigningError,
+    base_units_to_decimal,
+    build_eip712_order,
+    canonical_decimal,
+    generate_salt,
+    is_valid_ladder_odds,
+    percentage_odds_to_prob,
+    prob_to_decimal_odds,
+    serialize_order_for_api,
+    sign_eip712_order,
+    stake_to_base_units,
+)
+
+
+class TradingError(Exception):
+    def __init__(self, code: str, message: str, retry_after: int | None = None):
+        self.code = code
+        self.message = message
+        self.retry_after = retry_after
+        super().__init__(message)
+
+
+_ERC20_ABI = [
+    {
+        "type": "function",
+        "name": "balanceOf",
+        "stateMutability": "view",
+        "inputs": [{"name": "owner", "type": "address"}],
+        "outputs": [{"type": "uint256"}],
+    },
+    {
+        "type": "function",
+        "name": "allowance",
+        "stateMutability": "view",
+        "inputs": [{"name": "owner", "type": "address"}, {"name": "spender", "type": "address"}],
+        "outputs": [{"type": "uint256"}],
+    },
+    {
+        "type": "function",
+        "name": "decimals",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "uint8"}],
+    },
+    {
+        "type": "function",
+        "name": "symbol",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "string"}],
+    },
+]
+
+_WEB3_CACHE: dict[str, tuple[float, Web3]] = {}
+_WEB3_LOCK = threading.Lock()
+_WEB3_TTL_SECONDS = 60
+
+
+def get_sx_web3(rpc_url: str, expected_chain_id: int = 4162) -> Web3:
+    now = time.monotonic()
+    with _WEB3_LOCK:
+        entry = _WEB3_CACHE.get(rpc_url)
+        if entry is not None and entry[0] > now:
+            return entry[1]
+    w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 10}))
+    chain_id = w3.eth.chain_id
+    if int(chain_id) != int(expected_chain_id):
+        raise TradingError("rpc_wrong_chain", f"RPC 链 ID 不匹配（期望 {expected_chain_id}，实际 {chain_id}）")
+    with _WEB3_LOCK:
+        _WEB3_CACHE[rpc_url] = (time.monotonic() + _WEB3_TTL_SECONDS, w3)
+    return w3
+
+
+def clear_web3_cache() -> None:
+    with _WEB3_LOCK:
+        _WEB3_CACHE.clear()
+
+
+@dataclass(slots=True)
+class OrderInspection:
+    chain_id: int
+    escrow_address: str
+    base_token: str
+    base_token_symbol: str
+    base_token_decimals: int
+    ladder_step_size: int
+    min_order_size: Decimal
+    balance: Decimal | None
+    allowance: Decimal | None
+    allowance_status: str
+    maintenance_post_only: bool
+    best_bid_prob: Decimal | None
+    best_ask_prob: Decimal | None
+    book_version: str
+
+
+@dataclass(slots=True)
+class SubmitOrderResult:
+    ok: bool
+    state: str
+    external_order_id: str | None = None
+    error_code: str | None = None
+    message: str | None = None
+    filled_stake: Decimal | None = None
+
+
+class ExchangeAdapter(Protocol):
+    def get_metadata(self, *, fresh: bool = False) -> dict[str, Any]: ...
+    def get_orderbook(self, market_hash: str) -> dict[str, Any]: ...
+    def get_balance_and_allowance(self, base_token: str, spender: str) -> tuple[Decimal | None, Decimal | None, str]: ...
+    def inspect_order(self, market_hash: str, base_token: str, stake: Decimal, percentage_odds: int, time_in_force: str) -> OrderInspection: ...
+    def sign_and_submit_order(
+        self,
+        *,
+        market_hash: str,
+        base_token: str,
+        stake: Decimal,
+        decimals: int,
+        percentage_odds: int,
+        expiry: int,
+        is_outcome_one: bool,
+        time_in_force: str,
+        client_order_id: str,
+        salt: int | None = None,
+    ) -> tuple[int, SubmitOrderResult]: ...
+    def cancel_order(self, external_order_id: str) -> dict[str, Any]: ...
+    def fetch_orders(self, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]: ...
+    def fetch_fills(self, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]: ...
+    def get_realtime_token(self) -> str: ...
+
+
+class SxBetAdapter:
+    def __init__(self, settings: Settings, wallet: WalletConfig, client: SxBetClient | None = None):
+        self.settings = settings
+        self.wallet = wallet
+        self.client = client or SxBetClient(settings.sx_api_base_url)
+
+    def _credential(self) -> WalletSecrets:
+        ref = self.wallet.credential_ref
+        cred = self.settings.wallet_credentials.get(ref) if ref else None
+        if cred is None:
+            raise TradingError("credentials_missing", "钱包未配置有效凭据")
+        try:
+            signer = Account.from_key(cred.private_key.get_secret_value()).address.lower()
+        except Exception as exc:
+            raise TradingError("wallet_invalid", "签名私钥无效") from exc
+        if signer != self.wallet.signer_address.lower():
+            raise TradingError("signer_mismatch", "私钥与配置签名者地址不一致")
+        if self.wallet.wallet_type == "EOA" and signer != self.wallet.wallet_address.lower():
+            raise TradingError("wallet_mismatch", "EOA 钱包地址与签名者地址不一致")
+        return cred
+
+    def get_metadata(self, *, fresh: bool = False) -> dict[str, Any]:
+        try:
+            return self.client.get_metadata_obv3(fresh=fresh)
+        except SxBetApiError as exc:
+            raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
+
+    def get_orderbook(self, market_hash: str) -> dict[str, Any]:
+        cred = self._credential()
+        try:
+            return self.client.get_orderbook_snapshot(
+                market_hash, cred.sx_api_key.get_secret_value(), show_taker_perspective=True
+            )
+        except SxBetApiError as exc:
+            raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
+
+    def get_balance_and_allowance(
+        self, base_token: str, spender: str, decimals: int = 6
+    ) -> tuple[Decimal | None, Decimal | None, str]:
+        if not self.settings.sx_rpc_url:
+            return None, None, "rpc_unconfigured"
+        try:
+            w3 = get_sx_web3(self.settings.sx_rpc_url.get_secret_value(), self.settings.sx_chain_id)
+            token = w3.eth.contract(address=Web3.to_checksum_address(base_token), abi=_ERC20_ABI)
+            owner = Web3.to_checksum_address(self.wallet.wallet_address)
+            escrow = Web3.to_checksum_address(spender)
+            raw_bal = token.functions.balanceOf(owner).call()
+            raw_allow = token.functions.allowance(owner, escrow).call()
+            balance = base_units_to_decimal(int(raw_bal), decimals)
+            allowance = base_units_to_decimal(int(raw_allow), decimals)
+            status = "approved" if allowance > 0 else "missing"
+            return balance, allowance, status
+        except TradingError:
+            raise
+        except Exception:
+            return None, None, "unknown"
+
+    def check_wallet_health(self) -> dict[str, Any]:
+        steps: list[dict[str, Any]] = []
+        try:
+            meta = self.get_metadata()
+            domain = meta.get("domain") or {}
+            active_asset = meta.get("activeAsset") or {}
+            escrow = str(domain.get("verifyingContract") or active_asset.get("escrowAddress") or "")
+            base_token = str(active_asset.get("baseToken") or self.settings.sx_default_base_token).lower()
+            symbol = str(active_asset.get("symbol") or "USDC")
+            decimals = int(active_asset.get("decimals") or 6)
+            steps.append({"step": "metadata", "ok": True, "detail": f"OBv3 链 ID {meta.get('chainId')} · {symbol}"})
+        except TradingError as exc:
+            steps.append({"step": "metadata", "ok": False, "detail": exc.message})
+            return {"ok": False, "steps": steps, "balance": None, "allowance": None, "symbol": "USDC"}
+
+        try:
+            self._credential()
+            steps.append({"step": "credentials", "ok": True, "detail": "私钥与签名者地址校验通过"})
+        except TradingError as exc:
+            steps.append({"step": "credentials", "ok": False, "detail": exc.message})
+            return {"ok": False, "steps": steps, "balance": None, "allowance": None, "symbol": symbol}
+
+        try:
+            self.get_realtime_token()
+            steps.append({"step": "api_key", "ok": True, "detail": "SX Bet API Key 鉴权通过"})
+        except TradingError as exc:
+            steps.append({"step": "api_key", "ok": False, "detail": exc.message})
+
+        balance, allowance, allow_status = self.get_balance_and_allowance(base_token, escrow, decimals)
+        if allow_status == "rpc_unconfigured":
+            steps.append({"step": "rpc", "ok": False, "detail": "未配置 SXBET_SX_RPC_URL"})
+        elif allow_status == "unknown":
+            steps.append({"step": "rpc", "ok": False, "detail": "无法读取链上余额与授权"})
+        else:
+            steps.append(
+                {
+                    "step": "balance",
+                    "ok": balance is not None and balance > 0,
+                    "detail": f"余额 {canonical_decimal(balance)} {symbol}" if balance is not None else "未知",
+                }
+            )
+            steps.append(
+                {
+                    "step": "allowance",
+                    "ok": allow_status == "approved",
+                    "detail": f"Escrow 授权 {canonical_decimal(allowance)} {symbol}" if allowance is not None else "未授权",
+                }
+            )
+        return {
+            "ok": all(step["ok"] for step in steps),
+            "steps": steps,
+            "balance": canonical_decimal(balance) if balance is not None else None,
+            "allowance": canonical_decimal(allowance) if allowance is not None else None,
+            "allowance_status": allow_status,
+            "symbol": symbol,
+            "base_token": base_token,
+            "escrow_address": escrow,
+            "chain_id": int(meta.get("chainId") or self.settings.sx_chain_id),
+        }
+
+    def inspect_order(
+        self,
+        market_hash: str,
+        base_token: str,
+        stake: Decimal,
+        percentage_odds: int,
+        time_in_force: str,
+    ) -> OrderInspection:
+        meta = self.get_metadata()
+        domain = meta.get("domain") or {}
+        active_asset = meta.get("activeAsset") or {}
+        limits = meta.get("limits") or {}
+        escrow = str(domain.get("verifyingContract") or active_asset.get("escrowAddress") or "")
+        symbol = str(active_asset.get("symbol") or "USDC")
+        decimals = int(active_asset.get("decimals") or 6)
+        step_size = int(meta.get("oddsLadderStepSize") or DEFAULT_LADDER_STEP_SIZE)
+        min_size = Decimal(str(limits.get("orderSizeMinimum") or "1"))
+        maintenance_post_only = bool(meta.get("maintenancePostOnlyMode"))
+
+        if maintenance_post_only and time_in_force in ("IOC", "FOK"):
+            raise TradingError("post_only_mode", "SX Bet 当前处于仅挂单维护模式 (post-only)")
+        if stake < min_size:
+            raise TradingError("size_invalid", f"投注额不能低于最小限制 {canonical_decimal(min_size)} {symbol}")
+        if not is_valid_ladder_odds(percentage_odds, step_size):
+            raise TradingError("odds_ladder_invalid", f"赔率不符合阶梯步长（oddsLadderStepSize={step_size}）")
+
+        book = self.get_orderbook(market_hash)
+        version = str(book.get("version") or int(time.time()))
+        best_o1 = None
+        best_o2 = None
+        o1_rows = book.get("outcomeOne") or []
+        o2_rows = book.get("outcomeTwo") or []
+        if isinstance(o1_rows, list) and o1_rows and isinstance(o1_rows[0], dict) and o1_rows[0].get("percentageOdds"):
+            best_o1 = percentage_odds_to_prob(o1_rows[0]["percentageOdds"])
+        if isinstance(o2_rows, list) and o2_rows and isinstance(o2_rows[0], dict) and o2_rows[0].get("percentageOdds"):
+            best_o2 = percentage_odds_to_prob(o2_rows[0]["percentageOdds"])
+
+        token_addr = (base_token or str(active_asset.get("baseToken") or self.settings.sx_default_base_token)).lower()
+        balance, allowance, allow_status = self.get_balance_and_allowance(token_addr, escrow, decimals)
+        if balance is not None and balance < stake:
+            raise TradingError("balance_insufficient", f"钱包 {symbol} 余额不足")
+        if allowance is not None and allowance < stake:
+            raise TradingError("allowance_insufficient", f"OBv3 Escrow {symbol} 授权额度不足，请先在链上授权")
+
+        return OrderInspection(
+            chain_id=int(meta.get("chainId") or self.settings.sx_chain_id),
+            escrow_address=escrow,
+            base_token=token_addr,
+            base_token_symbol=symbol,
+            base_token_decimals=decimals,
+            ladder_step_size=step_size,
+            min_order_size=min_size,
+            balance=balance,
+            allowance=allowance,
+            allowance_status=allow_status,
+            maintenance_post_only=maintenance_post_only,
+            best_bid_prob=best_o1,
+            best_ask_prob=best_o2,
+            book_version=version,
+        )
+
+    def sign_and_submit_order(
+        self,
+        *,
+        market_hash: str,
+        base_token: str,
+        stake: Decimal,
+        decimals: int,
+        percentage_odds: int,
+        expiry: int,
+        is_outcome_one: bool,
+        time_in_force: str,
+        client_order_id: str,
+        salt: int | None = None,
+    ) -> tuple[int, SubmitOrderResult]:
+        cred = self._credential()
+        meta = self.get_metadata()
+        domain = meta.get("domain") or {}
+        used_salt = salt if salt is not None else generate_salt()
+        try:
+            bet_units = stake_to_base_units(stake, decimals)
+            order = build_eip712_order(
+                market_hash=market_hash,
+                base_token=base_token,
+                total_bet_size=bet_units,
+                percentage_odds=percentage_odds,
+                salt=used_salt,
+                expiry=expiry,
+                maker=self.wallet.wallet_address,
+                is_maker_betting_outcome_one=is_outcome_one,
+            )
+            signature = sign_eip712_order(cred.private_key.get_secret_value(), domain, order)
+        except SigningError as exc:
+            return used_salt, SubmitOrderResult(ok=False, state="rejected", error_code="sign_failed", message=str(exc))
+
+        payload_order = {
+            "order": serialize_order_for_api(order),
+            "signature": signature,
+            "timeInForce": time_in_force,
+            "clientOrderId": client_order_id,
+        }
+        try:
+            response = self.client.post_orders_v3(
+                cred.sx_api_key.get_secret_value(), [payload_order], wait_for_outcome=True
+            )
+        except SxBetApiError as exc:
+            if exc.status_code is not None and 400 <= exc.status_code < 500:
+                return used_salt, SubmitOrderResult(ok=False, state="rejected", error_code=exc.code, message=exc.message)
+            return used_salt, SubmitOrderResult(ok=False, state="unknown", error_code=exc.code, message=exc.message)
+
+        data = response.get("data")
+        results = data if isinstance(data, list) else (data.get("orders") if isinstance(data, dict) else [])
+        first = results[0] if isinstance(results, list) and results else {}
+        if not isinstance(first, dict):
+            return used_salt, SubmitOrderResult(ok=False, state="unknown", error_code="response_unknown")
+
+        status = str(first.get("status") or first.get("outcome") or "").upper()
+        order_id = str(first.get("orderId") or first.get("id") or "") or None
+        raw_filled = first.get("filledSize") or first.get("fillAmount")
+        filled_stake = base_units_to_decimal(raw_filled, decimals) if raw_filled not in (None, "") else None
+        if status in ("ACTIVE", "SUBMITTED", "RESTING"):
+            return used_salt, SubmitOrderResult(ok=True, state="pending", external_order_id=order_id, filled_stake=filled_stake)
+        if status in ("FILLED",):
+            return used_salt, SubmitOrderResult(ok=True, state="filled", external_order_id=order_id, filled_stake=filled_stake or stake)
+        if status in ("PARTIALLY_FILLED",):
+            return used_salt, SubmitOrderResult(ok=True, state="partially_filled", external_order_id=order_id, filled_stake=filled_stake)
+        if status in ("EXPIRED",):
+            return used_salt, SubmitOrderResult(ok=False, state="expired", external_order_id=order_id, error_code="order_expired")
+        if status in ("CANCELLED", "CANCELED"):
+            return used_salt, SubmitOrderResult(ok=False, state="cancelled", external_order_id=order_id, error_code="order_cancelled")
+        if status in ("FAILED", "REJECTED"):
+            return used_salt, SubmitOrderResult(
+                ok=False,
+                state="rejected",
+                error_code=str(first.get("reason") or first.get("errorCode") or "rejected")[:80],
+                message=str(first.get("message") or ""),
+            )
+        return used_salt, SubmitOrderResult(ok=False, state="unknown", external_order_id=order_id, error_code="response_unknown")
+
+    def cancel_order(self, external_order_id: str) -> dict[str, Any]:
+        cred = self._credential()
+        try:
+            return self.client.delete_orders_v3(cred.sx_api_key.get_secret_value(), [external_order_id])
+        except SxBetApiError as exc:
+            raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
+
+    def fetch_orders(self, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]:
+        cred = self._credential()
+        try:
+            return self.client.get_orders_v3(cred.sx_api_key.get_secret_value(), market_hashes=market_hashes)
+        except SxBetApiError as exc:
+            raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
+
+    def fetch_fills(self, *, market_hashes: list[str] | None = None) -> list[dict[str, Any]]:
+        cred = self._credential()
+        try:
+            return self.client.get_fills(
+                cred.sx_api_key.get_secret_value(),
+                market_hashes=market_hashes,
+                maker_address=self.wallet.wallet_address,
+            )
+        except SxBetApiError as exc:
+            raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
+
+    def get_realtime_token(self) -> str:
+        cred = self._credential()
+        try:
+            return self.client.get_realtime_token(cred.sx_api_key.get_secret_value())
+        except SxBetApiError as exc:
+            raise TradingError(exc.code, exc.message, retry_after=exc.retry_after) from exc
+
+    @staticmethod
+    def odds_summary(percentage_odds: int) -> dict[str, str]:
+        prob = percentage_odds_to_prob(percentage_odds)
+        dec = prob_to_decimal_odds(prob)
+        return {
+            "percentage_odds": str(percentage_odds),
+            "implied_prob": canonical_decimal(prob.quantize(Decimal("0.000001"))),
+            "decimal_odds": canonical_decimal(dec.quantize(Decimal("0.0001"))),
+        }

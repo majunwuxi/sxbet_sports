@@ -27,13 +27,13 @@ async function submit() {
 
 <template>
   <main class="login-layout">
-    <section class="login-intro" aria-label="PolySports 介绍">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">P</span> PolySports</div>
-      <div class="intro-copy"><p class="eyebrow">SPORTS · DATA · ORGANIZATION</p><h1>赛事，<br>清晰掌握。</h1><p>一个用于管理足球与 NBA 赛事的个人工作台。</p></div>
+    <section class="login-intro" aria-label="SXBet Sports 介绍">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">S</span> SXBet Sports</div>
+      <div class="intro-copy"><p class="eyebrow">SX BET · OBV3 · TRADING</p><h1>赛事，<br>清晰掌握。</h1><p>基于 SX Bet (OBv3) 的足球与 NBA 下注、串关与复盘工作台。</p></div>
       <p class="intro-foot">PRIVATE WORKSPACE <span>·</span> UTC+8</p>
     </section>
     <section class="login-main"><div class="login-card">
-      <p class="eyebrow">ADMINISTRATOR</p><h2>欢迎回来</h2><p class="muted">使用管理员账号登录 PolySports。</p>
+      <p class="eyebrow">ADMINISTRATOR</p><h2>欢迎回来</h2><p class="muted">使用管理员账号登录 SXBet Sports。</p>
       <form @submit.prevent="submit">
         <label for="username">用户名</label><input id="username" v-model="username" name="username" autocomplete="username" required maxlength="100" />
         <label for="password">密码</label><div class="password-field"><input id="password" v-model="password" :type="showPassword ? 'text' : 'password'" name="password" autocomplete="current-password" required /><button type="button" class="show-password" :aria-label="showPassword ? '隐藏密码' : '显示密码'" @click="showPassword = !showPassword">{{ showPassword ? '隐藏' : '显示' }}</button></div>

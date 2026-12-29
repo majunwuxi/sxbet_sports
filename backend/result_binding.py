@@ -11,20 +11,19 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .gamma import normal
 from .models import Game, League, ResultBindingRequest, Team, TeamAlias
 from .scheduler import db_now, watch_game
 from .sports_sources import (
     SourceError,
-    api_football_keys_from_settings,
     call_with_api_football_keys,
     fetch_football_date,
     fetch_schedule,
     next_api_football_reset,
 )
+from .sxbet_markets import normalize_team_name as normal
 from .team_directory import NBA_SHORT_NAMES, football_name_variants, nba_name_variants
 
-log = logging.getLogger('polysports.result_binding')
+log = logging.getLogger('sxbet.result_binding')
 FOOTBALL_SCHEDULE_CACHE_TTL_SECONDS = 1800
 FOOTBALL_SCHEDULE_CACHE_MAX_DAYS = 16
 _football_date_cache: dict[str, tuple[float, list]] = {}
@@ -63,7 +62,7 @@ def _cached_football_date(keys: list[str] | str, day, client) -> list:
 
 def request_binding_for_accepted_order(db, game_id):
     game = db.get(Game, game_id)
-    if not game or game.provider != 'polymarket':
+    if not game or game.provider != 'sxbet':
         return
     if game.sport not in ('football', 'nba'):
         raise ValueError('unsupported sport')

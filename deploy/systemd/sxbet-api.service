@@ -1,0 +1,31 @@
+[Unit]
+Description=SXBet Sports FastAPI
+Wants=sxbet-migrate.service time-sync.target
+After=sxbet-migrate.service network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=sxbet
+Group=sxbet
+WorkingDirectory=/opt/sxbet-src/sxbet_sports
+LoadCredential=sxbet.env:/etc/sxbet/sxbet.env
+UnsetEnvironment=SXBET_DATABASE_URL SXBET_ENVIRONMENT SXBET_AUTH_SECRET SXBET_PUBLIC_ORIGIN SXBET_API_FOOTBALL_KEY SXBET_API_FOOTBALL_KEYS SXBET_BALLDONTLIE_KEY SXBET_WALLETS SXBET_WALLET_CREDENTIALS SXBET_SX_API_BASE_URL SXBET_SX_WS_URL SXBET_SX_RPC_URL SXBET_SX_CHAIN_ID SXBET_SX_DEFAULT_BASE_TOKEN SXBET_PARLAY_EXECUTION_ENABLED SXBET_AGENT_READ_TOKEN SXBET_ORDER_LIMIT_PERCENT SXBET_ORDER_LIMIT_FLOOR_USD SXBET_MAX_DAILY_USD SXBET_MAX_MORNING_USD SXBET_MAX_AFTERNOON_USD
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ExecStart=/opt/sxbet-src/sxbet_sports/.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

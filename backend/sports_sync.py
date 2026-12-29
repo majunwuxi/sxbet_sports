@@ -115,40 +115,39 @@ def upsert_game(db: Session, source: SourceGame, run_id: uuid.UUID | None, *, re
         reschedule_watch(db, game, old_start)
 
 
-def upsert_polymarket_game(db: Session, source, run_id: uuid.UUID | None, sport: str = 'football') -> None:
+def upsert_sxbet_game(db: Session, source_event, run_id: uuid.UUID | None, sport: str = 'football') -> None:
     from .sports_sources import SourceTeam
 
     existing = db.scalar(
-        select(Game).where(Game.provider == 'polymarket', Game.external_id == source.game_id).with_for_update()
+        select(Game).where(Game.provider == 'sxbet', Game.external_id == source_event.sport_x_event_id).with_for_update()
     )
-    # 发现数据仅提供赛程；不能覆盖已有赛果或将市场状态当作赛果。
     status = existing.status if existing else 'scheduled'
     provider_status = (existing.provider_status or 'market_discovered') if existing else 'market_discovered'
     game = SourceGame(
-        'polymarket',
+        'sxbet',
         sport,
-        source.game_id,
-        source.starts_at,
+        source_event.sport_x_event_id,
+        source_event.starts_at,
         status,
         provider_status,
-        SourceTeam(source.home.source_id, source.home.name, source.home.logo_url),
-        SourceTeam(source.away.source_id, source.away.name, source.away.logo_url),
-        source.competition_id if sport == 'football' else None,
-        source.competition_name if sport == 'football' else None,
+        SourceTeam(str(source_event.home), source_event.home, None),
+        SourceTeam(str(source_event.away), source_event.away, None),
+        str(source_event.league_id) if source_event.league_id is not None else None,
+        source_event.league_label,
         None,
         existing.home_score if existing else None,
         existing.away_score if existing else None,
     )
     upsert_game(db, game, run_id)
-    stored = db.scalar(select(Game).where(Game.provider == 'polymarket', Game.external_id == source.game_id))
+    stored = db.scalar(select(Game).where(Game.provider == 'sxbet', Game.external_id == source_event.sport_x_event_id))
     stored.market_available = True
 
 
-def apply_polymarket_scan(db: Session, games, run: SyncRun) -> None:
+def apply_sxbet_scan(db: Session, events, run: SyncRun) -> None:
     newer = db.scalar(
         select(SyncRun.id)
         .where(
-            SyncRun.provider == 'polymarket',
+            SyncRun.provider == 'sxbet',
             SyncRun.sport == run.sport,
             SyncRun.status == 'succeeded',
             SyncRun.started_at > run.started_at,
@@ -160,15 +159,15 @@ def apply_polymarket_scan(db: Session, games, run: SyncRun) -> None:
     db.execute(
         update(Game)
         .where(
-            Game.provider == 'polymarket',
+            Game.provider == 'sxbet',
             Game.sport == run.sport,
             Game.starts_at >= run.window_start,
             Game.starts_at < run.window_end,
         )
         .values(market_available=False)
     )
-    for game in games:
-        upsert_polymarket_game(db, game, run.id, run.sport)
+    for ev in events:
+        upsert_sxbet_game(db, ev, run.id, run.sport)
 
 
 def run_sync(
@@ -179,8 +178,10 @@ def run_sync(
     client: httpx.Client | None = None,
     now: datetime | None = None,
     sport: str | None = None,
+    sx_api_base_url: str = 'https://api.sx.bet',
+    default_base_token: str = '0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b',
 ) -> uuid.UUID:
-    if provider not in ('api_football', 'balldontlie', 'polymarket'):
+    if provider not in ('api_football', 'balldontlie', 'sxbet'):
         raise ValueError('unknown provider')
     sport = sport or ('nba' if provider == 'balldontlie' else 'football')
     if (
@@ -211,19 +212,22 @@ def run_sync(
     owned = client is None
     source_client = client or httpx.Client()
     try:
-        if provider == 'polymarket':
-            if sport == 'football':
-                from .polymarket_football import discover_football
+        if provider == 'sxbet':
+            from .sxbet_client import SxBetClient
+            from .sxbet_markets import discover_events
 
-                games, pages, received = discover_football(source_client, start)
-            else:
-                from .polymarket_nba import discover_nba
-
-                games, pages, received = discover_nba(source_client, start)
+            sx_client = SxBetClient(sx_api_base_url, http_client=source_client)
+            events = discover_events(
+                sx_client,
+                sport,
+                window_start=start,
+                window_hours=36,
+                default_base_token=default_base_token,
+            )
+            games, pages, received = events, 1, sum(len(ev.markets) for ev in events)
         else:
             games, pages, received = fetch_schedule(provider, key, start, source_client)
         if provider == 'balldontlie':
-            # 官方默认排除季前赛，单独请求并合并；任一请求失败均不能标记成功。
             preseason, extra_pages, extra_received = fetch_schedule(
                 provider, key, start, source_client, season_type='preseason'
             )
@@ -233,12 +237,11 @@ def run_sync(
                     raise SourceError('conflicting_fixture')
                 unique[game.external_id] = game
             games, pages, received = list(unique.values()), pages + extra_pages, received + extra_received
-        # 各来源的写入串行化，唯一键仍由 PostgreSQL 约束；请求阶段不持锁。
         with Session(engine) as db, db.begin():
             db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:provider))'), {'provider': provider})
             run = db.get(SyncRun, run_id)
-            if provider == 'polymarket':
-                apply_polymarket_scan(db, games, run)
+            if provider == 'sxbet':
+                apply_sxbet_scan(db, games, run)
             else:
                 for game in games:
                     upsert_game(db, game, run_id)

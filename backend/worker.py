@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from .config import get_settings
 from .database import make_engine
 from .espn_football import fetch_espn_football_by_id, fetch_espn_football_result
+from .exchange_adapter import TradingError
 from .log_redaction import install_log_redaction
 from .models import Game, GameRevision, Job, League, ResultBindingRequest, SyncRun, Team, WatchedGame
 from .result_binding import verified_team_names
@@ -34,15 +35,14 @@ from .sports_sources import (
     SourceError,
     api_football_keys_from_settings,
     call_with_api_football_keys,
-    fetch_football_games_batch,
+    fetch_football_games_batch,  # noqa: F401
     fetch_game,
     fetch_schedule,
     next_api_football_reset,
 )
-from .sports_sync import apply_polymarket_scan, upsert_game
-from .trading_gateway import TradingError
+from .sports_sync import apply_sxbet_scan, upsert_game
 
-log = logging.getLogger('polysports.worker')
+log = logging.getLogger('sxbet.worker')
 IDLE_SECONDS = 15
 HEARTBEAT_SECONDS = 15
 SCHEDULE_SECONDS = 60
@@ -156,8 +156,6 @@ class LeaseLost(Exception):
 
 
 def fetch_work(engine, job_id, token, settings, client):
-    cached_poll = None
-    poll_batch_ids = None
     fallback_ctx = None
     espn_direct_ctx = None
     with Session(engine) as db:
@@ -171,15 +169,15 @@ def fetch_work(engine, job_id, token, settings, client):
             provider = run.provider
             start = run.window_start
             sport = run.sport
-        elif job.kind == 'combo_reconcile':
-            combo_id = job.combo_rfq_id
+        elif job.kind == 'parlay_reconcile':
+            parlay_id = job.parlay_id
         elif job.kind == 'trade_reconcile':
             from .trade_reconcile import fetch_order
 
             trade_id = job.trade_intent_id
         elif job.kind == 'ou45_snapshot':
             snapshot_now = db_now(db)
-        elif job.kind != 'combo_watchdog':
+        else:
             watched = db.get(WatchedGame, job.watched_game_id)
             if watched.state != 'active':
                 return None
@@ -188,7 +186,7 @@ def fetch_work(engine, job_id, token, settings, client):
                 return None
             provider = game.provider
             external_id = game.external_id
-            if provider == 'polymarket':
+            if provider == 'sxbet':
                 binding = db.scalar(
                     select(ResultBindingRequest).where(
                         ResultBindingRequest.game_id == game.id, ResultBindingRequest.state == 'bound'
@@ -226,28 +224,27 @@ def fetch_work(engine, job_id, token, settings, client):
         from .ou45_snapshots import fetch_ou45_snapshots
 
         return fetch_ou45_snapshots(engine, client, job.due_at or snapshot_now)
-    if job.kind == 'combo_watchdog':
-        from .combo_reconcile import fetch_combo_watchdog
+    if job.kind == 'parlay_reconcile':
+        from .parlay_reconcile import fetch_parlay
 
-        return fetch_combo_watchdog(engine, settings)
-    if job.kind == 'combo_reconcile':
-        from .combo_reconcile import fetch_combo
-
-        return fetch_combo(engine, combo_id, settings)
+        return fetch_parlay(engine, parlay_id, settings)
     if job.kind == 'trade_reconcile':
         return fetch_order(engine, trade_id, settings)
-    if provider == 'polymarket':
+    if provider == 'sxbet':
         if job.kind == 'result_poll':
             raise SourceError('binding_required')
-        if sport == 'football':
-            from .polymarket_football import discover_football
+        from .sxbet_client import SxBetClient
+        from .sxbet_markets import discover_events
 
-            return discover_football(client, start)
-        if sport == 'nba':
-            from .polymarket_nba import discover_nba
-
-            return discover_nba(client, start)
-        raise SourceError('invalid_sport')
+        sx_client = SxBetClient(settings.sx_api_base_url, http_client=client)
+        events = discover_events(
+            sx_client,
+            sport,
+            window_start=start,
+            window_hours=36,
+            default_base_token=settings.sx_default_base_token,
+        )
+        return events, 1, sum(len(ev.markets) for ev in events)
     if provider == 'espn_football':
         if job.kind == 'result_poll':
             assert espn_direct_ctx is not None
@@ -335,8 +332,8 @@ def apply_work(
                 else:
                     games, pages, received = payload
                     db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:provider))'), {'provider': run.provider})
-                    if run.provider == 'polymarket':
-                        apply_polymarket_scan(db, games, run)
+                    if run.provider == 'sxbet':
+                        apply_sxbet_scan(db, games, run)
                     else:
                         for game in games:
                             upsert_game(db, game, run.id)
@@ -348,14 +345,26 @@ def apply_work(
                     run.error_code = run.error_summary = None
                     finish_attempt(db, job, now, 'succeeded')
                     job.status = 'done'
-            elif job.kind == 'combo_reconcile':
-                from .combo_reconcile import apply_combo
+            elif job.kind == 'parlay_reconcile':
+                from .parlay_reconcile import apply_parlay_reconcile
 
-                apply_combo(db, job, payload, error, settings=settings)
+                done, delay = apply_parlay_reconcile(db, job.parlay_id, payload or {})
+                finish_attempt(db, job, now, 'succeeded')
+                if done:
+                    job.status = 'done'
+                else:
+                    job.status = 'pending'
+                    job.due_at = now + (delay or timedelta(seconds=60))
             elif job.kind == 'trade_reconcile':
-                from .trade_reconcile import apply_reconciliation
+                from .trade_reconcile import apply_order_reconcile
 
-                apply_reconciliation(db, job, payload, error)
+                done, delay = apply_order_reconcile(db, job.trade_intent_id, payload or {})
+                finish_attempt(db, job, now, 'succeeded')
+                if done:
+                    job.status = 'done'
+                else:
+                    job.status = 'pending'
+                    job.due_at = now + (delay or timedelta(seconds=60))
             elif job.kind == 'cleanup':
                 if error:
                     retry_or_fail(db, job, now, error, timedelta(hours=1))
@@ -446,7 +455,7 @@ def apply_work(
                         )
                 else:
                     # 严格防止错误的来源记录关联至被关注赛事。
-                    if game.provider == 'polymarket':
+                    if game.provider == 'sxbet':
                         binding = db.scalar(
                             select(ResultBindingRequest).where(
                                 ResultBindingRequest.game_id == game.id, ResultBindingRequest.state == 'bound'
@@ -469,7 +478,7 @@ def apply_work(
                         raise SourceError('final_score_missing')
                     old_start = game.starts_at
                     first = watch.last_checked_at is None
-                    if game.provider == 'polymarket':
+                    if game.provider == 'sxbet':
                         if (game.starts_at, game.status, game.home_score, game.away_score) != (
                             payload.starts_at,
                             payload.status,

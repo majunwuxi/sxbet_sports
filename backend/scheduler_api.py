@@ -12,13 +12,13 @@ from sqlalchemy.orm import Session
 from . import auth
 from .models import (
     AuditEvent,
-    ComboLeg,
-    ComboRFQ,
     Game,
     Job,
     JobRun,
-    MarketOutcome,
+    ParlayLeg,
+    ParlayRequest,
     ScheduleRevision,
+    SxOutcome,
     SyncRun,
     SyncSchedule,
     Team,
@@ -78,9 +78,9 @@ def job_targets(db, jobs):
         return {}
     watches = objects_by_id(db, WatchedGame, {job.watched_game_id for job in jobs if job.kind == 'result_poll'})
     intents = objects_by_id(db, TradeIntent, {job.trade_intent_id for job in jobs if job.kind == 'trade_reconcile'})
-    combos = objects_by_id(db, ComboRFQ, {job.combo_rfq_id for job in jobs if job.kind == 'combo_reconcile'})
+    combos = objects_by_id(db, ParlayRequest, {job.parlay_id for job in jobs if job.kind == 'parlay_reconcile'})
     runs = objects_by_id(db, SyncRun, {job.sync_run_id for job in jobs if job.kind == 'sync'})
-    combo_legs = rows_by_attr(db, ComboLeg, 'rfq_id', list(combos))
+    combo_legs = rows_by_attr(db, ParlayLeg, 'parlay_id', list(combos))
     game_ids = (
         {watch.game_id for watch in watches.values()}
         | {intent.game_id for intent in intents.values()}
@@ -90,7 +90,7 @@ def job_targets(db, jobs):
     teams = objects_by_id(
         db, Team, {game.home_team_id for game in games.values()} | {game.away_team_id for game in games.values()}
     )
-    outcomes = objects_by_id(db, MarketOutcome, {intent.outcome_id for intent in intents.values()})
+    outcomes = objects_by_id(db, SxOutcome, {intent.outcome_id for intent in intents.values()})
 
     def for_game(game_id):
         game = games.get(game_id)
@@ -112,19 +112,19 @@ def job_targets(db, jobs):
                         'type': 'trade',
                         'intent_id': str(intent.id),
                         'trade_state': intent.state,
-                        'side': intent.side,
+                        'order_mode': intent.order_mode,
                         'label': target['label'] + (' · ' + outcome.label if outcome else ''),
                     }
                 )
-        elif job.kind == 'combo_reconcile':
-            combo = combos.get(job.combo_rfq_id)
+        elif job.kind == 'parlay_reconcile':
+            combo = combos.get(job.parlay_id)
             if combo:
                 targets = [x for x in (for_game(leg.game_id) for leg in combo_legs.get(combo.id, [])) if x]
                 target = {
-                    'type': 'combo',
-                    'combo_id': str(combo.id),
+                    'type': 'parlay',
+                    'parlay_id': str(combo.id),
                     'state': combo.state,
-                    'label': '；'.join(x['label'] for x in targets) if targets else '组合腿不可用',
+                    'label': '；'.join(x['label'] for x in targets) if targets else '串关腿不可用',
                     'starts_at': min((x['starts_at'] for x in targets), default=None),
                     'legs': targets,
                 }
@@ -150,28 +150,28 @@ def job_target(db, job):
         if not intent:
             return None
         target = game_target(db, intent.game_id) or {'type': 'game', 'label': '比赛不可用'}
-        outcome = db.get(MarketOutcome, intent.outcome_id)
+        outcome = db.get(SxOutcome, intent.outcome_id)
         target.update(
             {
                 'type': 'trade',
                 'intent_id': str(intent.id),
                 'trade_state': intent.state,
-                'side': intent.side,
+                'order_mode': intent.order_mode,
                 'label': target['label'] + (' · ' + outcome.label if outcome else ''),
             }
         )
         return target
-    if job.kind == 'combo_reconcile':
-        combo = db.get(ComboRFQ, job.combo_rfq_id)
+    if job.kind == 'parlay_reconcile':
+        combo = db.get(ParlayRequest, job.parlay_id)
         if not combo:
             return None
-        legs = list(db.scalars(select(ComboLeg).where(ComboLeg.rfq_id == combo.id)))
+        legs = list(db.scalars(select(ParlayLeg).where(ParlayLeg.parlay_id == combo.id)))
         targets = [x for x in (game_target(db, leg.game_id) for leg in legs) if x]
         return {
-            'type': 'combo',
-            'combo_id': str(combo.id),
+            'type': 'parlay',
+            'parlay_id': str(combo.id),
             'state': combo.state,
-            'label': '；'.join(x['label'] for x in targets) if targets else '组合腿不可用',
+            'label': '；'.join(x['label'] for x in targets) if targets else '串关腿不可用',
             'starts_at': min((x['starts_at'] for x in targets), default=None),
             'legs': targets,
         }
@@ -189,7 +189,7 @@ def job_target(db, job):
 def add_watch(request: Request, game_id: uuid.UUID):
     with Session(request.app.state.engine) as db, db.begin():
         game = db.get(Game, game_id)
-        if game and game.provider == 'polymarket':
+        if game and game.provider == 'sxbet':
             return auth.error(request, 409, 'BINDING_REQUIRED', '赛事赛果来源尚未绑定，当前不能关注或下单。')
         watch = watch_game(db, game_id)
         if watch is None:
@@ -283,13 +283,13 @@ def schedules(request: Request):
 
 class ScheduleItem(BaseModel):
     sport: Literal['football', 'nba']
-    provider: Literal['polymarket', 'balldontlie']
+    provider: Literal['sxbet', 'balldontlie']
     utc_time: time
     enabled: bool = True
 
     @model_validator(mode='after')
     def valid(self):
-        if self.utc_time.tzinfo is not None or self.provider != 'polymarket':
+        if self.utc_time.tzinfo is not None or self.provider != 'sxbet':
             raise ValueError('invalid schedule')
         return self
 
@@ -309,7 +309,7 @@ class ScheduleUpdate(BaseModel):
 @router.put('/sync-schedules')
 def update_schedules(request: Request, body: ScheduleUpdate):
     with Session(request.app.state.engine) as db, db.begin():
-        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('polysports-scheduler'))"))
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('sxbet-scheduler'))"))
         rev = db.scalar(select(ScheduleRevision).where(ScheduleRevision.id == 1).with_for_update())
         if rev.revision != body.revision:
             return auth.error(request, 409, 'CONFLICT', '计划已被修改，请刷新后重试')
@@ -376,7 +376,7 @@ class ManualSync(BaseModel):
 
 @router.post('/sync-runs', status_code=202)
 def queue_sync(request: Request, body: ManualSync):
-    provider = 'polymarket'
+    provider = 'sxbet'
     with Session(request.app.state.engine) as db, db.begin():
         db.execute(
             text('SELECT pg_advisory_xact_lock(hashtext(:name))'),

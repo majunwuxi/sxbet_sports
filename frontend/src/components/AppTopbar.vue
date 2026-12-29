@@ -10,9 +10,9 @@ useWalletSummaryLifecycle()
 
 const assetTooltip = computed(() => {
   const parts = [
-    `可用余额：${formatSummaryMoney(walletSummary.balance)} pUSD`,
-    `未结算投入：${formatSummaryMoney(walletSummary.unsettledStake)} pUSD`,
-    `资产总额：${formatSummaryMoney(walletSummary.totalAssets)} pUSD`,
+    `可用余额：${formatSummaryMoney(walletSummary.balance)} USDC`,
+    `未结算投入：${formatSummaryMoney(walletSummary.unsettledStake)} USDC`,
+    `资产总额：${formatSummaryMoney(walletSummary.totalAssets)} USDC`,
   ]
   if (walletSummary.walletCount > 1) {
     parts.push(`已配置 ${walletSummary.walletCount} 个钱包合计`)
@@ -32,7 +32,7 @@ const assetTooltip = computed(() => {
         <span class="sr-only">钱包状态</span>
         <span class="topbar-assets-item">余额 <strong>{{ formatSummaryMoney(walletSummary.balance) }}</strong></span>
         <span class="topbar-assets-sep" aria-hidden="true">·</span>
-        <span class="topbar-assets-item">总资产 <strong>{{ formatSummaryMoney(walletSummary.totalAssets) }}</strong> <small>pUSD</small></span>
+        <span class="topbar-assets-item">总资产 <strong>{{ formatSummaryMoney(walletSummary.totalAssets) }}</strong> <small>USDC</small></span>
       </RouterLink>
       <span>{{ username }}</span>
       <button class="text-button" @click="emit('signOut')">退出</button>

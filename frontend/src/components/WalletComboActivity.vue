@@ -55,7 +55,7 @@ watch(() => [props.gameId,props.refreshKey], () => { if (props.record) return; i
     <h3 class="card-title"><span>组合{{fill.side==='BUY'?'买入':'卖出'}} · 已成交</span><span class="external-order-source">钱包导入</span><span class="pnl-badge" :class="pnlBadge(fill).cls" :title="pnlBadge(fill).hint">{{pnlBadge(fill).text}}</span></h3>
     <div class="buy-metrics wallet-fill-metrics">
       <div class="buy-metric"><span class="buy-metric-label">成交份额</span><strong class="buy-metric-value">{{fill.size}} 份</strong></div>
-      <div class="buy-metric"><span class="buy-metric-label">成交金额</span><strong class="buy-metric-value">{{fill.amount}} pUSD</strong></div>
+      <div class="buy-metric"><span class="buy-metric-label">成交金额</span><strong class="buy-metric-value">{{fill.amount}} USDC</strong></div>
     </div>
     <p class="order-times">成交时间 {{formatDateTimeSeconds(fill.traded_at)}} UTC+8</p>
     <div v-for="leg in fill.legs" :key="leg.condition" class="leg-chip">{{match ? matchOption(leg.title,leg.outcome,match) : leg.title+' · '+leg.outcome}}

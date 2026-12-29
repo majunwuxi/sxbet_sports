@@ -55,16 +55,17 @@ export async function refreshWalletSummary(force = false): Promise<void> {
   walletSummary.loading = true
   inFlight = (async () => {
     try {
-      const data = await api('/wallets/summary')
-      walletSummary.walletCount = Number(data?.wallet_count ?? 0)
+      const data = await api('/wallet-summary')
+      const wallets = Array.isArray(data?.wallets) ? data.wallets : []
+      walletSummary.walletCount = wallets.length
       walletSummary.balance = data?.balance ?? null
-      walletSummary.balanceComplete = Boolean(data?.balance_complete)
-      walletSummary.unsettledStake = data?.unsettled_stake ?? null
-      walletSummary.totalAssets = data?.total_assets ?? null
-      walletSummary.checkedAt = data?.checked_at ?? null
+      walletSummary.balanceComplete = data?.balance !== null && data?.balance !== undefined
+      walletSummary.unsettledStake = data?.open_stake ?? null
+      walletSummary.totalAssets = data?.total_equity ?? null
+      walletSummary.checkedAt = new Date().toISOString()
       lastFetchedAt = Date.now()
     } catch {
-      // 顶部资产栏静默降级为占位显示，不阻塞页面正常操作
+      // 静默降级
     } finally {
       walletSummary.loading = false
       inFlight = null

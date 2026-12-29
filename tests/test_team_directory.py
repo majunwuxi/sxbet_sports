@@ -11,7 +11,7 @@ def team(name, sport='football', name_zh=None, logo_url=None, translation_status
 
 
 def test_user_directory_exact_football_name_and_placeholder():
-    record=team('Manchester United', logo_url='https://polymarket-upload.s3.us-east-2.amazonaws.com/soccer-ball.png')
+    record=team('Manchester United', logo_url=None)
     result=display_team(record)
     assert result['name_zh']=='曼联' and result['name_zh_source']=='sportsmatch'
     assert result['logo_url']=='https://media.api-sports.io/football/teams/33.png'

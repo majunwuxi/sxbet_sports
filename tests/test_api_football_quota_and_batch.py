@@ -247,8 +247,8 @@ def test_worker_fetch_work_batches_football_polls_and_caches_siblings(monkeypatc
         watch2_id: S(id=watch2_id, state='active', game_id=game2_id),
     }
     games = {
-        game1_id: S(id=game1_id, provider='polymarket', external_id='pm-1', status='scheduled', home_score=None, away_score=None, starts_at=now, home_team_id='h1', away_team_id='a1', league_id=None),
-        game2_id: S(id=game2_id, provider='polymarket', external_id='pm-2', status='scheduled', home_score=None, away_score=None, starts_at=now, home_team_id='h2', away_team_id='a2', league_id=None),
+        game1_id: S(id=game1_id, provider='sxbet', external_id='pm-1', status='scheduled', home_score=None, away_score=None, starts_at=now, home_team_id='h1', away_team_id='a1', league_id=None),
+        game2_id: S(id=game2_id, provider='sxbet', external_id='pm-2', status='scheduled', home_score=None, away_score=None, starts_at=now, home_team_id='h2', away_team_id='a2', league_id=None),
     }
     teams = {
         'h1': S(id='h1', source_name='Home 1', name_zh=None, translation_status='missing'),

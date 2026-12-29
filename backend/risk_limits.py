@@ -3,8 +3,8 @@ from decimal import Decimal
 
 from sqlalchemy import text
 
+from .exchange_adapter import TradingError
 from .models import TradeLimitSettingsRow
-from .trading_gateway import TradingError
 
 TZ_UTC8 = timezone(timedelta(hours=8))
 PERIOD_LABELS = {
@@ -28,14 +28,12 @@ def period_window(now_utc8: datetime):
 
 
 def effective_period_limit(settings, period: str) -> Decimal | None:
-    """读取指定时段的买入上限；若数据库行为旧版配置行（尚未显式设定分时段字段），回退到 max_daily_usd。"""
     attr = 'max_morning_usd' if period == 'am' else 'max_afternoon_usd'
     has_split_fields = hasattr(settings, 'max_morning_usd') or hasattr(settings, 'max_afternoon_usd')
     if has_split_fields:
         value = getattr(settings, attr, None)
         if value is not None:
             return value
-        # 若两个时段字段均为 None，但旧版环境变量或旧版数据库配置行仅设置了 max_daily_usd，兼容回退
         if (
             getattr(settings, 'max_morning_usd', None) is None
             and getattr(settings, 'max_afternoon_usd', None) is None
@@ -77,19 +75,18 @@ def check_buy_limit(settings, amount, available):
 
 
 def reserve_buy_budget(db, defaults, wallet_id, order_id, amount, available, now=None):
-    db.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended('polysports:trade-limit-settings', 0))"))
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended('sxbet:trade-limit-settings', 0))"))
     settings = configured_limits(db, defaults)
     check_buy_limit(settings, amount, available)
-    # Shared lock across single and combo orders, held until the intent and reservation commit.
     db.execute(
-        text('SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))'), {'key': f'polysports:buy-budget:{wallet_id}'}
+        text('SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))'), {'key': f'sxbet:buy-budget:{wallet_id}'}
     )
     limits = limit_snapshot(db, settings, wallet_id, now=now)
     remaining = limits['remaining_daily_usd']
     if remaining is not None and amount > remaining:
         raise TradingError(
             'daily_limit_exceeded',
-            f"超过当前时段（北京时间 {limits['period_label']}）买入剩余额度 {remaining} pUSD",
+            f"超过当前时段（北京时间 {limits['period_label']}）买入剩余额度 {remaining} USDC",
         )
     db.execute(
         text('''INSERT INTO trade_budget_reservations (order_id, wallet_id, day, period, amount)
