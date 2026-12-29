@@ -142,6 +142,7 @@ def refresh_game(
             snapshot[1],
             home_names,
             away_names,
+            only_main_line=snapshot[4] != "sxbet",
             source_event_id=snapshot[5] if snapshot[4] == "sxbet" else None,
             default_base_token=default_base_token,
         )

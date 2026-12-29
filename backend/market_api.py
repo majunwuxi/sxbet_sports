@@ -16,9 +16,24 @@ from .config import Settings
 from .exchange_adapter import SxBetAdapter, TradingError
 from .live_markets import fetch_live_markets
 from .markets import begin_refresh, refresh_game, trading_blockers
-from .models import Game, League, MarketLink, MarketRefresh, SxEvent, SxMarket, SxOutcome, Team
+from .models import (
+    FootballDisplaySettings,
+    Game,
+    MarketLink,
+    MarketRefresh,
+    ParlayLeg,
+    ParlayRequest,
+    SxEvent,
+    SxMarket,
+    SxOutcome,
+    Team,
+    TradeFill,
+    TradeIntent,
+)
 from .risk_limits import configured_limits, limit_snapshot
-from .sxbet_client import SxBetClient
+from .sports_api import FOOTBALL_COMPETITIONS, game_data, game_prefetch, selected_competitions, sx_league_filter
+from .sxbet_client import SxBetApiError, SxBetClient
+from .sxbet_markets import discover_event_for_game
 from .sxbet_signing import canonical_decimal, percentage_odds_to_prob, prob_to_decimal_odds
 from .trading import wallet_for, wallet_id
 
@@ -340,67 +355,69 @@ def quick_parlay_games(
     else:
         end_dt = start_dt + timedelta(minutes=80)
 
+    if not start_dt.tzinfo or not end_dt.tzinfo or end_dt <= start_dt:
+        return auth.error(request, 422, "invalid_window", "请检查起止时间")
     with Session(request.app.state.engine) as db:
-        games = list(
-            db.scalars(
-                select(Game)
-                .where(
-                    Game.sport == sport,
-                    Game.starts_at >= start_dt,
-                    Game.starts_at <= end_dt,
-                    Game.status.in_(("scheduled", "live")),
-                )
-                .order_by(Game.starts_at, Game.id)
-                .limit(50)
-            )
+        query = select(Game).where(
+            Game.sport == sport, Game.provider == "sxbet", Game.market_available.is_(True),
+            Game.starts_at >= start_dt, Game.starts_at < end_dt, Game.status.in_(("scheduled", "live")),
         )
+        if sport == "football":
+            selected = selected_competitions(db.get(FootballDisplaySettings, 1))
+            if selected is not None:
+                query = query.where(Game.league_id.in_(sx_league_filter(selected)))
+        games = list(db.scalars(query.order_by(Game.starts_at, Game.id).limit(51)))
+        related = game_prefetch(db, games)
+        labels = {ident: name for name, ids in FOOTBALL_COMPETITIONS.values() for ident in ids}
         items = []
-        for g in games:
-            home = db.get(Team, g.home_team_id)
-            away = db.get(Team, g.away_team_id)
-            league = db.get(League, g.league_id) if g.league_id else None
-            links = list(
-                db.scalars(
-                    select(MarketLink).where(MarketLink.game_id == g.id, MarketLink.state.in_(("confirmed", "candidate")))
-                )
-            )
-            mkts = []
-            for lk in links:
-                m = db.get(SxMarket, lk.market_id)
-                if not m or m.status != "ACTIVE" or m.market_category not in ("1x2", "moneyline", "totals", "spreads"):
-                    continue
-                outs = list(
-                    db.scalars(select(SxOutcome).where(SxOutcome.market_id == m.id).order_by(SxOutcome.outcome_index))
-                )
-                mkts.append(
-                    {
-                        "market_link_id": str(lk.id),
-                        "market_hash": m.market_hash,
-                        "category": m.market_category,
-                        "line": canonical_decimal(m.line) if m.line is not None else None,
-                        "question": m.question,
-                        "outcomes": [
-                            {"id": str(o.id), "is_outcome_one": o.is_outcome_one, "label": o.label} for o in outs
-                        ],
-                    }
-                )
-            items.append(
-                {
-                    "id": str(g.id),
-                    "sport": g.sport,
-                    "league_name": (league.name_zh or league.name) if league else None,
-                    "home": (home.name_zh or home.source_name) if home else "",
-                    "away": (away.name_zh or away.source_name) if away else "",
-                    "starts_at": g.starts_at.isoformat(),
-                    "markets": mkts,
-                }
-            )
-    return ok(
-        request,
-        {
-            "sport": sport,
-            "start_at": start_dt.isoformat(),
-            "end_at": end_dt.isoformat(),
-            "games": items,
-        },
-    )
+        for game in games[:50]:
+            item = game_data(db, game, related)
+            league = related[1].get(game.league_id)
+            item["league_name"] = labels.get(league.external_id, league.name_zh or league.name) if league else sport
+            items.append(item)
+    return ok(request, {"sport": sport, "games": items, "truncated": len(games) > 50,
+                        "start_at": start_dt.isoformat(), "end_at": end_dt.isoformat()})
+
+
+@router.get("/quick-parlay/games/{game_id}/prices")
+def quick_prices(request: Request, game_id: uuid.UUID):
+    settings = request.app.state.settings
+    with Session(request.app.state.engine) as db:
+        game = db.get(Game, game_id)
+        if not game or game.provider != "sxbet" or not game.market_available:
+            return auth.error(request, 404, "not_found", "赛事已下架")
+        sport, starts, event_id = game.sport, game.starts_at, game.external_id
+        filled = set(db.execute(
+            select(TradeIntent.market_hash, TradeIntent.is_outcome_one)
+            .join(TradeFill, TradeFill.intent_id == TradeIntent.id)
+            .where(TradeIntent.game_id == game_id, TradeFill.status.in_(("LOCKED", "SETTLED", "CONFIRMED", "FILLED")))
+        ).tuples())
+        filled.update(db.execute(
+            select(ParlayLeg.market_hash, ParlayLeg.is_outcome_one)
+            .join(ParlayRequest, ParlayRequest.id == ParlayLeg.parlay_id)
+            .where(ParlayLeg.game_id == game_id, ParlayRequest.state == "confirmed")
+        ).tuples())
+    client = SxBetClient(settings.sx_api_base_url)
+    credential = next((settings.wallet_credentials[w.credential_ref] for w in settings.wallets
+                       if w.credential_ref in settings.wallet_credentials), None)
+    try:
+        matches = discover_event_for_game(client, sport, starts, [], [], source_event_id=event_id,
+                                          only_main_line=False, default_base_token=settings.sx_default_base_token)
+        markets = [m for event, _ in matches for m in event.markets
+                   if m.status == "ACTIVE" and m.category in ("1x2", "moneyline", "totals", "spreads", "dnb")]
+        odds = client.best_taker_odds([m.market_hash for m in markets], credential.sx_api_key.get_secret_value()) if credential else {}
+    except SxBetApiError as exc:
+        return auth.error(request, 502, exc.code, exc.message)
+    items = []
+    for m in markets:
+        book = odds.get(m.market_hash, {})
+        outcomes = []
+        for o in m.outcomes:
+            level = book.get("outcomeOne" if o.is_outcome_one else "outcomeTwo")
+            prob = percentage_odds_to_prob(level["percentageOdds"]) if level and int(level.get("size") or 0) > 0 else None
+            outcomes.append({"label": o.label, "index": o.index, "filled": (m.market_hash, o.is_outcome_one) in filled,
+                             "price": canonical_decimal(prob) if prob else None,
+                             "decimal_odds": canonical_decimal(prob_to_decimal_odds(prob).quantize(Decimal("0.00000001"))) if prob else None})
+        items.append({"market_hash": m.market_hash, "category": m.category, "question": m.question,
+                      "line": canonical_decimal(m.line) if m.line is not None else None, "outcomes": outcomes})
+    return ok(request, {"markets": items, "configured": bool(credential), "observed_at": datetime.now(UTC).isoformat()})

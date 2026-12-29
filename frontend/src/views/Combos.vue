@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
 import { api } from '../api'
 import { csrfHeaders, session } from '../auth'
 import { useSignOut } from '../composables/useSignOut'
@@ -128,6 +128,8 @@ async function executeParlay(id: string) {
     busy.value = false
   }
 }
+
+onActivated(() => { legs.value = readComboDraft() })
 
 onMounted(() => {
   void load()

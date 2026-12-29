@@ -183,7 +183,9 @@ def test_live_detail_uses_exact_event_and_exposes_taker_prices():
                teamOneName="Atlanta Hawks", teamTwoName="Chicago Bulls", type=226,
                outcomeOneName="Atlanta Hawks", outcomeTwoName="Chicago Bulls", gameTime=int(now.timestamp()))
     client.get_active_markets.return_value = {"markets": [row, dict(row, sportXeventId="wrong", marketHash="0x"+"bb"*32)]}
-    client.get_orderbook_snapshot.return_value = {"outcomeTwo": [{"percentageOdds": str(4*10**19), "size": "123"}]}
+    client.event_taker_books.return_value = {
+        row["marketHash"]: {"outcomeTwo": [{"percentageOdds": str(4*10**19), "size": "123"}]}
+    }
     data = fetch_live_markets(client, source_id="L21371850", sport="nba", starts_at=now,
                               home="Atlanta Hawks", away="Chicago Bulls", api_key="test")
     assert client.get_active_markets.call_args.kwargs["event_id"] == "L21371850"
@@ -192,3 +194,37 @@ def test_live_detail_uses_exact_event_and_exposes_taker_prices():
     assert market["id"] == row["marketHash"] and market["category"] == "moneyline"
     assert market["accepting_orders"] and not market["closed"]
     assert [o["price"] for o in market["outcomes"]] == [None, "0.4"]
+
+
+def test_detail_loads_alternate_lines_and_paginated_books():
+    from datetime import UTC, datetime
+
+    import httpx
+
+    from backend.live_markets import fetch_live_markets
+    from backend.sxbet_client import SxBetClient
+
+    now = datetime.now(UTC)
+    event = "L21353505"
+    hashes = ["0x" + c * 64 for c in "ab"]
+
+    def handle(req):
+        assert req.url.params["eventId"] == event
+        if req.url.path == "/markets/active":
+            assert "onlyMainLine" not in req.url.params
+            rows = [dict(marketHash=h, sportXeventId=event, sportId=5, type=2, line=n, mainLine=i == 0,
+                         teamOneName="Casa Pia", teamTwoName="Famalicão", gameTime=int(now.timestamp()),
+                         outcomeOneName=f"Over {n}", outcomeTwoName=f"Under {n}")
+                    for i, (h, n) in enumerate(zip(hashes, (2.5, 3.5), strict=True))]
+            return httpx.Response(200, json={"data": {"markets": rows}})
+        assert req.url.path == "/orderbook-v3/snapshot/event"
+        assert req.url.params["showTakerPerspective"] == "true"
+        second = req.url.params.get("nextKey") == "next"
+        book = {"marketHash": hashes[int(second)], "outcomeTwo": [
+            {"percentageOdds": str((42 if second else 36)*10**18), "size": "1000000"}]}
+        return httpx.Response(200, json={"data": {"markets": [book], "nextKey": None if second else "next"}})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        data = fetch_live_markets(SxBetClient(http_client=http), source_id=event, sport="football",
+                                  starts_at=now, home="Casa Pia", away="Famalicão", api_key="test")
+    assert [m["outcomes"][1]["price"] for m in data["events"][0]["markets"]] == ["0.36", "0.42"]

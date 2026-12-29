@@ -201,6 +201,26 @@ class SxBetClient:
                 return row
         raise SxBetApiError("sx_market_missing", "SX market unavailable")
 
+    def best_taker_odds(self, hashes: list[str], api_key: str) -> dict[str, dict]:
+        result = {}
+        for start in range(0, len(hashes), 80):
+            data = self._request(
+                "GET", "/orders-v3/odds/best",
+                params={"marketHashes": ",".join(hashes[start:start + 80]), "showTakerPerspective": "true"},
+                api_key=api_key,
+            ).get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("bestOdds"), list):
+                raise SxBetApiError("invalid_odds", "SX Bet 报价格式无效")
+            for row in data["bestOdds"]:
+                result[row["marketHash"].lower()] = row
+        return result
+
+    def event_taker_books(self, event_id: str, api_key: str) -> dict[str, dict]:
+        rows = self._pages(
+            "/orderbook-v3/snapshot/event", api_key, "markets", eventId=event_id, showTakerPerspective="true"
+        )
+        return {row["marketHash"].lower(): row for row in rows}
+
     def get_orderbook_snapshot(
         self,
         market_hash: str,

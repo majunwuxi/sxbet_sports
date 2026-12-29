@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from .sxbet_client import SxBetClient
+from .sxbet_client import SxBetApiError, SxBetClient
 from .sxbet_markets import discover_event_for_game
 from .sxbet_signing import canonical_decimal, percentage_odds_to_prob, prob_to_decimal_odds
 
@@ -47,11 +47,19 @@ def fetch_live_markets(
         [home],
         [away],
         source_event_id=source_id,
+        only_main_line=not source_id,
         default_base_token=default_base_token,
     )
     events_out = []
+    prices_unavailable = False
     for ev, _ in matches:
         mkts = []
+        books = {}
+        if api_key:
+            try:
+                books = client.event_taker_books(ev.sport_x_event_id, api_key)
+            except SxBetApiError:
+                prices_unavailable = True
         for m in ev.markets:
             item: dict[str, Any] = {
                 "id": m.market_hash,
@@ -71,17 +79,11 @@ def fetch_live_markets(
                 ],
             }
             if api_key:
-                try:
-                    snap = client.get_orderbook_snapshot(m.market_hash, api_key, show_taker_perspective=True)
-                    item["outcome_one_book"] = [
-                        lv for lv in (_format_level(x) for x in (snap.get("outcomeOne") or [])[:5]) if lv
+                snap = books.get(m.market_hash, {})
+                for side, key in (("outcomeOne", "outcome_one_book"), ("outcomeTwo", "outcome_two_book")):
+                    item[key] = [
+                        level for raw in (snap.get(side) or [])[:5] if (level := _format_level(raw))
                     ]
-                    item["outcome_two_book"] = [
-                        lv for lv in (_format_level(x) for x in (snap.get("outcomeTwo") or [])[:5]) if lv
-                    ]
-                except Exception:
-                    item["outcome_one_book"] = []
-                    item["outcome_two_book"] = []
             for outcome in item["outcomes"]:
                 levels = item.get("outcome_one_book" if outcome["is_outcome_one"] else "outcome_two_book")
                 outcome["price"] = levels[0]["implied_prob"] if levels else None
@@ -101,6 +103,7 @@ def fetch_live_markets(
         )
     return {
         "events": events_out,
+        "prices_unavailable": prices_unavailable,
         "match_status": "source_identity" if source_id else "candidate",
         "observed_at": (datetime.now(UTC)).isoformat(),
     }

@@ -75,6 +75,27 @@ const name = (team: Team) => team.name_zh || team.source_name
 const scoreLabel = (game: any) =>
   game.status === 'finished' ? '全场比分' : game.status === 'live' ? '当前比分' : '比分'
 
+const teamKey = (value?: string) => (value || '').normalize('NFKC').trim().toLowerCase()
+function resultRank(event: any, market: any) {
+  const label = teamKey(market.outcomes[0]?.label)
+  if (!label || market.category !== '1x2') return 3
+  if (label === teamKey(event.home)) return 0
+  if (label === 'tie' || label === 'draw') return 1
+  if (label === teamKey(event.away)) return 2
+  return 3
+}
+function marketHeading(event: any, market: any) {
+  const rank = resultRank(event, market)
+  if (rank === 1) return '平局'
+  if (rank === 0 || rank === 2) {
+    const team = rank === 0 ? detail.value?.home_team : detail.value?.away_team
+    const label = event.read_only ? market.outcomes[0].label : team?.name_zh || market.outcomes[0].label
+    return (rank === 0 ? '主胜 · ' : '客胜 · ') + label
+  }
+  if (market.category === 'totals' && market.line != null) return '全场大小 ' + market.line
+  if (market.category === 'spreads') return market.outcomes.map((o:any) => o.label).join(' / ')
+  return market.group || market.question || '市场'
+}
 const totalLine = (market: any) => {
   if (market.line != null) return Number(market.line)
   const text = String(market.group || market.question || '')
@@ -102,7 +123,8 @@ const marketGroups = computed(() => {
     events: (liveData.value?.events || [])
       .map((event: any) => {
         const markets = event.markets.filter((market: any) => (market.category === '1x2' ? 'moneyline' : market.category) === def.type)
-        if (def.type === 'totals') markets.sort(compareTotals)
+        if (def.type === 'moneyline') markets.sort((a:any, b:any) => resultRank(event, a) - resultRank(event, b))
+        if (def.type === 'totals' || def.type === 'spreads') markets.sort(compareTotals)
         return { ...event, markets }
       })
       .filter((event: any) => event.markets.length),
@@ -603,6 +625,7 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
         <p v-if="liveLoading" role="status" class="market-empty">正在查询市场…</p>
         <p v-else-if="liveError" role="alert" class="market-empty">{{ liveError }}</p>
         <template v-else-if="liveData">
+          <p v-if="liveData.prices_unavailable" class="market-empty" role="alert">盘口已加载，暂时无法获取价格，请稍后刷新。</p>
           <p v-if="!liveData.events.length" class="market-empty">未发现可核对的 SX Bet 市场。</p>
           <section v-for="group in marketGroups" :key="group.type" class="classified-markets">
             <div class="market-category-heading">
@@ -624,7 +647,7 @@ defineExpose({ open, close, silentRefresh, openGameId, isOpen })
               </div>
               <div class="moneyline-grid">
                 <div v-for="market in event.markets" :key="market.id" class="market-tile">
-                  <h4>{{ market.group || market.question || '市场' }}</h4>
+                  <h4>{{ marketHeading(event, market) }}</h4>
                   <p v-if="market.group && market.question" class="market-question">{{ market.question }}</p>
                   <span class="market-state">
                     {{

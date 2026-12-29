@@ -175,3 +175,24 @@ def test_production_rejects_mixed_network():
             sx_chain_id=79479957,
             sx_api_base_url="https://api.sx.bet",
         )
+
+
+def test_quick_prices_use_batched_taker_books():
+    hashes = ["0x" + format(i, "064x") for i in range(101)]
+    sizes = []
+
+    def handler(req):
+        assert req.url.path == "/orders-v3/odds/best"
+        assert req.headers["x-sx-api-key"] == "example"
+        assert req.url.params["showTakerPerspective"] == "true"
+        batch = req.url.params["marketHashes"].split(",")
+        sizes.append(len(batch))
+        rows = [{"marketHash": h, "outcomeOne": None,
+                 "outcomeTwo": {"size": "5000000", "percentageOdds": "47000000000000000000"}} for h in batch]
+        return httpx.Response(200, json={"data": {"bestOdds": rows}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        result = SxBetClient(http_client=http).best_taker_odds(hashes, "example")
+    assert len(result) == 101 and max(sizes) <= 100
+    assert result[hashes[-1]]["outcomeOne"] is None
+    assert result[hashes[-1]]["outcomeTwo"]["percentageOdds"] == "47000000000000000000"

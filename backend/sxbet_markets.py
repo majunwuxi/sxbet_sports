@@ -293,6 +293,7 @@ def discover_event_for_game(
     away_names: list[str],
     *,
     source_event_id: str | None = None,
+    only_main_line: bool = True,
     default_base_token: str = "0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b",
 ) -> list[tuple[NormalizedEvent, bool]]:
     """Find SX Bet events matching an internal game, returning (event, ordered) tuples."""
@@ -304,6 +305,7 @@ def discover_event_for_game(
         default_base_token=default_base_token,
         max_pages=10,
         event_id_filter=source_event_id,
+        only_main_line=only_main_line,
     )
     matches: list[tuple[NormalizedEvent, bool]] = []
     allow_short = sport == "football"
