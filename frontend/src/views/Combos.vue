@@ -123,6 +123,7 @@ const now = ref(Date.now())
 const active = ref('')
 const phase = ref('')
 const candidate = ref('')
+const sizeVerified = ref(false)
 const deadline = ref(0)
 let stopFeed: (() => void) | undefined
 let clock: number | undefined
@@ -142,11 +143,12 @@ function startFeed(item: any) {
   resetFeed()
   active.value = item.id
   phase.value = 'connecting'
-  stopFeed = listenParlay(item, () => phase.value = 'ready', hash => {
+  stopFeed = listenParlay(item, () => phase.value = 'ready', (hash, verified) => {
     if (!hash) {
       phase.value = 'failed'
       return
     }
+    sizeVerified.value = verified === true
     candidate.value = hash
     deadline.value = Date.now() + 55000
     phase.value = 'matched'
@@ -332,10 +334,10 @@ onMounted(() => {
             <template v-if="active === item.id">
               <div class="feed">
                 <span v-if="phase === 'connecting'">正在连接 SX Bet…</span>
-                <span v-else-if="phase === 'ready'">监听中 · 请在 2 分钟内到 <a href="https://sx.bet/" target="_blank" rel="noopener noreferrer">SX Bet ↗</a> 选择相同盘口、方向和本金，点击 Request parlay。请保留本页。</span>
+                <span v-else-if="phase === 'ready'">监听中 · 请在 2 分钟内到 <a href="https://sx.bet/" target="_blank" rel="noopener noreferrer">SX Bet ↗</a> 选择相同盘口和方向，如需输入本金请保持一致，再点击 Request parlay。请保留本页。</span>
                 <span v-else-if="phase === 'failed'">连接中断或超时，未匹配到完整询价。请重新监听后再询价。</span>
                 <template v-else-if="seconds(deadline)">
-                  <span>发现相同组合和本金的公开询价，无法确认发起人。请确认你刚刚在官网询价。约剩 {{ seconds(deadline) }} 秒</span>
+                  <span>发现相同组合的公开询价。{{ sizeVerified ? '本金一致。' : '官方未提供本金，无法核对金额。' }}无法确认发起人，请核对你刚在官网提交的组合。约剩 {{ seconds(deadline) }} 秒</span>
                   <button class="outline" :disabled="busy" @click="bindQuote(item.id, candidate, seconds(deadline))">确认匹配并获取报价</button>
                 </template>
                 <span v-else>候选已过期，请重新监听并询价。</span>
@@ -347,7 +349,7 @@ onMounted(() => {
               <button class="outline" :disabled="busy || !!active" @click="directQuote(item.id)">
                 {{ quoting === item.id ? '询价中…' : item.quoted_percentage_odds && seconds(Date.parse(item.quote_expires_at)) ? '刷新报价' : '直接获取报价' }}
               </button>
-              <button class="quiet" :disabled="busy || !!active" @click="startFeed(item)">开启询价监听</button>
+              <button class="outline" :disabled="busy || !!active" @click="startFeed(item)">开启询价监听</button>
               <template v-if="item.quoted_percentage_odds">
                 <span>本地有效期 {{ seconds(Date.parse(item.quote_expires_at)) }} 秒</span>
                 <button class="action" :disabled="busy || !!quoteError[item.id] || !executionEnabled || !seconds(Date.parse(item.quote_expires_at))" @click="executeParlay(item)">确认提交串关</button>

@@ -181,7 +181,19 @@ class SxBetAdapter:
             )
         except SxBetApiError as exc:
             if exc.status_code in (401, 403):
-                raise TradingError("rfq_denied", "SX 未授权直接询价，请使用官网询价监听") from exc
+                # Check the same credential on a documented read-only route. Never retry the RFQ.
+                status = exc.status_code
+                reason = "认证未通过" if status == 401 else "访问被拒绝"
+                try:
+                    self.client.get_realtime_token(cred.sx_api_key.get_secret_value())
+                except SxBetApiError as check:
+                    if check.status_code in (401, 403):
+                        detail = f"实时令牌接口也被拒绝（HTTP {check.status_code}），请检查钱包 API Key 和服务器访问权限"
+                    else:
+                        detail = "实时令牌接口验证未完成，暂时无法判断 API Key 是否有效"
+                else:
+                    detail = "同一 API Key 可获取实时令牌，但无法直接询价。可开启官网询价监听"
+                raise TradingError(f"rfq_http_{status}", f"SX 直接询价{reason}（HTTP {status}）。{detail}") from exc
             raise TradingError(exc.code, "SX 直接询价失败，未提交订单", retry_after=exc.retry_after) from exc
 
     def get_orderbook(self, market_hash: str) -> dict[str, Any]:

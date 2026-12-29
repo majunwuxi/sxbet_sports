@@ -15,7 +15,7 @@ function matches(ticket: Ticket, data: any): boolean {
       !Array.isArray(data.legs) || data.legs.length !== ticket.legs.length ||
       !/^\d+(\.\d{1,6})?$/.test(ticket.stake_amount)) return false
   const [whole, fraction = ''] = ticket.stake_amount.split('.')
-  if (data.requestSize !== BigInt(whole + fraction.padEnd(6, '0')).toString()) return false
+  if (data.requestSize !== undefined && data.requestSize !== BigInt(whole + fraction.padEnd(6, '0')).toString()) return false
   const remaining = new Map(ticket.legs.map(l => [l.market_hash.toLowerCase(), l.is_outcome_one]))
   for (const leg of data.legs) {
     const key = leg?.marketHash?.toLowerCase()
@@ -25,7 +25,7 @@ function matches(ticket: Ticket, data: any): boolean {
   return remaining.size === 0
 }
 
-export function listenParlay(ticket: Ticket, ready: () => void, finish: (hash?: string) => void) {
+export function listenParlay(ticket: Ticket, ready: () => void, finish: (hash?: string, sizeVerified?: boolean) => void) {
   let socket: WebSocket | undefined
   let closed = false
   let subscribed = false
@@ -35,10 +35,10 @@ export function listenParlay(ticket: Ticket, ready: () => void, finish: (hash?: 
     clearTimeout(timer)
     socket?.close()
   }
-  function end(hash?: string) {
+  function end(hash?: string, sizeVerified = false) {
     if (closed) return
     stop()
-    finish(hash)
+    finish(hash, sizeVerified)
   }
   async function connect() {
     const { token, ws_url } = await api('/ws-token?wallet_id_param=' + encodeURIComponent(ticket.wallet_id))
@@ -61,7 +61,7 @@ export function listenParlay(ticket: Ticket, ready: () => void, finish: (hash?: 
             ready()
           }
           const data = msg.push?.pub?.data
-          if (subscribed && msg.push?.channel === channel && matches(ticket, data)) return end(data.marketHash)
+          if (subscribed && msg.push?.channel === channel && matches(ticket, data)) return end(data.marketHash, data.requestSize !== undefined)
         } catch { continue }
       }
     }

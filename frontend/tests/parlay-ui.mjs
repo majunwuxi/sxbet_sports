@@ -45,7 +45,7 @@ try {
           assert.equal(req.postDataJSON().legs.length,2)
           data={parlay:record}
         } else if(url.pathname.endsWith('/rfq')) {
-          if(width===390) return route.fulfill({status:400,json:{error:{message:'SX 未授权直接询价'}}})
+          if(width!==1440) return route.fulfill({status:400,json:{error:{message:'SX 直接询价访问被拒绝（HTTP 403）'}}})
           data={...record,parlay_market_hash:marketHash,quote_expires_at:new Date(Date.now()+30000).toISOString(),
             state:'quoted',quoted_percentage_odds:'100',quoted_decimal_odds:'1.78',expected_payout:'8.9'}
         } else if(url.pathname.endsWith('/quote')) {
@@ -70,14 +70,14 @@ try {
     assert.ok(await create.isDisabled())
     await page.locator('.presets button').nth(1).click()
     await create.click()
-    if(width!==390) {
+    if(width===1440) {
       await page.getByRole('button',{name:'确认提交串关'}).waitFor()
       assert.equal(writes,2)
       await context.close()
       console.log('Direct quote OK',width)
       continue
     }
-    await page.getByRole('alert').filter({hasText:'SX 未授权直接询价'}).waitFor()
+    await page.getByRole('alert').filter({hasText:'SX 直接询价访问被拒绝（HTTP 403）'}).waitFor()
     await page.routeWebSocket('wss://mock.invalid/ws',ws=>ws.onMessage(raw=>{
       const msg=JSON.parse(raw.toString())
       if(msg.connect) return ws.send(JSON.stringify({id:1,connect:{}}))
@@ -86,13 +86,14 @@ try {
       ws.send(JSON.stringify({id:2,subscribe:{}}))
       const data={marketHash,baseToken:'USDC',requestSize:'5000000',
         legs:legs.map(l=>({marketHash:l.market_hash,bettingOutcomeOne:l.is_outcome_one})).reverse()}
+      if(width===390) delete data.requestSize
       for(const variant of [{requestSize:'1'},{baseToken:'other'},{legs:[data.legs[0],data.legs[0]]},{legs:data.legs.map(l=>({...l,bettingOutcomeOne:false}))},null]){
         const payload=variant?{...data,marketHash:'0x'+'b'.repeat(64),...variant}:data
         ws.send(JSON.stringify({push:{channel,pub:{data:payload}}}))
       }
     }))
     await page.getByRole('button',{name:'开启询价监听'}).click()
-    await page.getByText('发现相同组合',{exact:false}).waitFor()
+    await page.getByText(width===390?'无法核对金额':'本金一致',{exact:false}).waitFor()
     assert.equal(writes,2)
     await page.getByRole('button',{name:'确认匹配并获取报价'}).click()
     await page.getByRole('button',{name:'确认提交串关'}).waitFor()

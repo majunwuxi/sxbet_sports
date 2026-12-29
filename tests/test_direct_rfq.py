@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from backend import parlay_service as service
-from backend.exchange_adapter import TradingError
+from backend.exchange_adapter import SxBetAdapter, TradingError
 from backend.sxbet_client import SxBetApiError, SxBetClient
 
 HASH = "0x" + "a" * 64
@@ -70,3 +70,24 @@ def test_poll_reuses_market_and_honors_expiry(monkeypatch):
     ticket.state = "executing"
     with pytest.raises(TradingError):
         service.request_parlay_quote(None, None, pid, adapter)
+
+
+@pytest.mark.parametrize("status,check_status,expected", [
+    (401, None, "可获取实时令牌"),
+    (403, 401, "实时令牌接口也被拒绝"),
+    (403, 429, "验证未完成"),
+])
+def test_denial_diagnosis(status, check_status, expected):
+    client = Mock()
+    client.request_parlay.side_effect = SxBetApiError("denied", "secret", status_code=status)
+    if check_status:
+        client.get_realtime_token.side_effect = SxBetApiError("denied", "secret", status_code=check_status)
+    adapter = SxBetAdapter(Mock(), Mock(), client)
+    adapter._credential = Mock()
+    adapter._credential.return_value.sx_api_key.get_secret_value.return_value = "secret"
+    with pytest.raises(TradingError) as caught:
+        adapter.request_parlay("token", LEGS)
+    assert caught.value.code == f"rfq_http_{status}"
+    assert expected in caught.value.message and "secret" not in caught.value.message
+    client.request_parlay.assert_called_once()
+    client.get_realtime_token.assert_called_once_with("secret")
