@@ -35,7 +35,13 @@ class CreateParlayBody(BaseModel):
     parlay_market_hash: str | None = Field(default=None, pattern=r"^0x[0-9a-fA-F]{64}$")
 
 
+class ExecuteParlayBody(BaseModel):
+    parlay_market_hash: str = Field(pattern=r"^0x[0-9a-fA-F]{64}$")
+    percentage_odds: str = Field(pattern=r"^[0-9]{1,20}$")
+
+
 class BindParlayQuoteBody(BaseModel):
+    remaining_seconds: int = Field(default=60, ge=1, le=60, strict=True)
     parlay_market_hash: str = Field(pattern=r"^0x[0-9a-fA-F]{64}$")
 
 
@@ -92,6 +98,7 @@ def quote_parlay(request: Request, parlay_id: uuid.UUID, body: BindParlayQuoteBo
             request.app.state.settings,
             parlay_id,
             body.parlay_market_hash,
+            remaining_seconds=body.remaining_seconds,
         )
     except TradingError as exc:
         status = 404 if exc.code == "not_found" else 400
@@ -100,9 +107,12 @@ def quote_parlay(request: Request, parlay_id: uuid.UUID, body: BindParlayQuoteBo
 
 
 @router.post("/parlays/{parlay_id}/execute")
-def execute_parlay_route(request: Request, parlay_id: uuid.UUID):
+def execute_parlay_route(request: Request, parlay_id: uuid.UUID, body: ExecuteParlayBody):
     try:
-        data = execute_parlay(request.app.state.engine, request.app.state.settings, parlay_id)
+        data = execute_parlay(
+            request.app.state.engine, request.app.state.settings, parlay_id,
+            expected_hash=body.parlay_market_hash.lower(), expected_pct=int(body.percentage_odds),
+        )
     except TradingError as exc:
         status = 404 if exc.code == "not_found" else 400
         return auth.error(request, status, exc.code, exc.message, exc.retry_after)

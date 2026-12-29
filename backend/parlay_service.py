@@ -140,12 +140,30 @@ def create_parlay_draft(engine, settings: Settings, body, request_id: uuid.UUID)
         return parlay_id, True
 
 
+def _verify_market(adapter, mhash: str, legs: dict[str, bool]) -> None:
+    from .sxbet_client import SxBetApiError
+    try:
+        market = adapter.client.find_market(mhash)
+    except SxBetApiError as exc:
+        raise TradingError(exc.code, exc.message) from exc
+    remote = market.get("legs") or []
+    if not isinstance(remote, list) or any(
+        not isinstance(leg, dict) or type(leg.get("bettingOutcomeOne")) is not bool for leg in remote
+    ):
+        raise TradingError("parlay_unverified", "SX 未返回完整的串关方向")
+    if len(remote) != len(legs) or len(legs) < 2 or {
+        str(leg.get("marketHash")).lower(): leg.get("bettingOutcomeOne") for leg in remote
+    } != legs:
+        raise TradingError("parlay_unverified", "无法核实 SX 串关的全部盘口及方向，已停止操作")
+
+
 def bind_and_quote_parlay(
     engine,
     settings: Settings,
     parlay_id: uuid.UUID,
     parlay_market_hash: str,
     adapter_cls=SxBetAdapter,
+    *, remaining_seconds: int = PARLAY_TTL_SECONDS,
 ) -> dict:
     """Bind an SX Bet temporary parlay marketHash and fetch live OBv3 quote."""
     mhash = parlay_market_hash.lower()
@@ -155,8 +173,13 @@ def bind_and_quote_parlay(
             raise TradingError("not_found", "串关记录不存在")
         wallet = wallet_for(settings, parlay.wallet_id)
         stake = parlay.stake_amount
+        expires = db_now(db) + timedelta(seconds=min(remaining_seconds, PARLAY_TTL_SECONDS))
+        legs = {leg.market_hash.lower(): leg.is_outcome_one for leg in db.scalars(
+            select(ParlayLeg).where(ParlayLeg.parlay_id == parlay_id)
+        )}
 
     adapter = adapter_cls(settings, wallet)
+    _verify_market(adapter, mhash, legs)
     meta = adapter.get_metadata()
     step_size = int(meta.get("oddsLadderStepSize") or DEFAULT_LADDER_STEP_SIZE)
     book = adapter.get_orderbook(mhash)
@@ -175,7 +198,9 @@ def bind_and_quote_parlay(
         if parlay.state not in ("requesting", "quoted"):
             raise TradingError("parlay_invalid_state", "已提交的串关不能重新绑定报价")
         if parlay.parlay_market_hash != mhash or not parlay.quote_expires_at:
-            parlay.quote_expires_at = now + timedelta(seconds=PARLAY_TTL_SECONDS)
+            parlay.quote_expires_at = expires
+        else:
+            parlay.quote_expires_at = min(parlay.quote_expires_at, expires)
         if parlay.quote_expires_at <= now:
             raise TradingError("parlay_expired", "串关报价已过期")
         parlay.parlay_market_hash = mhash
@@ -188,7 +213,10 @@ def bind_and_quote_parlay(
         return parlay_data(db, parlay)
 
 
-def execute_parlay(engine, settings: Settings, parlay_id: uuid.UUID, adapter_cls=SxBetAdapter) -> dict:
+def execute_parlay(
+    engine, settings: Settings, parlay_id: uuid.UUID, adapter_cls=SxBetAdapter,
+    *, expected_hash: str, expected_pct: int,
+) -> dict:
     if not settings.parlay_execution_enabled:
         raise TradingError("parlay_disabled", "串关实盘执行默认关闭，请配置 SXBET_PARLAY_EXECUTION_ENABLED=true")
     with Session(engine) as db:
@@ -205,21 +233,14 @@ def execute_parlay(engine, settings: Settings, parlay_id: uuid.UUID, adapter_cls
         stake = parlay.stake_amount
         decimals = parlay.base_token_decimals
         pct = int(parlay.quoted_percentage_odds)
+        if mhash != expected_hash or pct != expected_pct:
+            raise TradingError("quote_changed", "报价已更新，请刷新记录并重新确认")
         legs = {leg.market_hash.lower(): leg.is_outcome_one for leg in db.scalars(
             select(ParlayLeg).where(ParlayLeg.parlay_id == parlay_id)
         )}
 
     adapter = adapter_cls(settings, wallet)
-    from .sxbet_client import SxBetApiError
-    try:
-        market = adapter.client.find_market(mhash)
-    except SxBetApiError as exc:
-        raise TradingError(exc.code, exc.message) from exc
-    remote = market.get("legs") or []
-    if len(remote) != len(legs) or len(legs) < 2 or {
-        str(leg.get("marketHash")).lower(): leg.get("bettingOutcomeOne") for leg in remote
-    } != legs:
-        raise TradingError("parlay_unverified", "无法核实 SX 串关的全部盘口及方向，已停止提交")
+    _verify_market(adapter, mhash, legs)
     inspection = adapter.inspect_order(mhash, base_token, stake, pct, "IOC")
     with Session(engine) as db, db.begin():
         parlay = db.scalar(select(ParlayRequest).where(ParlayRequest.id == parlay_id).with_for_update())
@@ -394,7 +415,7 @@ def parlay_data(db: Session, parlay: ParlayRequest) -> dict:
         "state": parlay.state,
         "parlay_market_hash": parlay.parlay_market_hash,
         "external_order_id": parlay.external_order_id,
-        "quoted_percentage_odds": str(parlay.quoted_percentage_odds) if parlay.quoted_percentage_odds else None,
+        "quoted_percentage_odds": str(int(parlay.quoted_percentage_odds)) if parlay.quoted_percentage_odds else None,
         "quoted_decimal_odds": canonical_decimal(parlay.quoted_decimal_odds) if parlay.quoted_decimal_odds else None,
         "expected_payout": canonical_decimal(parlay.expected_payout) if parlay.expected_payout else None,
         "reference_combined_odds": canonical_decimal(combined_ref_odds.quantize(Decimal("0.0001"))) if has_all_refs else None,

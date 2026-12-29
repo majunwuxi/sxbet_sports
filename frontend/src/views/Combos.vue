@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onActivated, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, onActivated, onMounted, ref } from 'vue'
 import { formatDateTime } from '../utils/format'
 import { api } from '../api'
 import { csrfHeaders, session } from '../auth'
 import { useSignOut } from '../composables/useSignOut'
 import { type ParlayDraftLeg, readComboDraft, saveComboDraft } from '../utils/comboDraft'
+import { listenParlay } from '../utils/parlayFeed'
 import AppSidebar from '../components/AppSidebar.vue'
 import AppTopbar from '../components/AppTopbar.vue'
 
@@ -13,7 +14,7 @@ const wallets = ref<any[]>([])
 const wallet = ref('')
 const legs = ref<ParlayDraftLeg[]>([])
 const stakeAmount = ref('5')
-const parlayMarketHash = ref('')
+
 const parlays = ref<any[]>([])
 const executionEnabled = ref(false)
 const message = ref('')
@@ -22,9 +23,8 @@ const signOut = useSignOut(message)
 
 const hashes = ref<Record<string,string>>({})
 const validHash = (v:string) => /^0x[0-9a-fA-F]{64}$/.test(v.trim())
-const invalidHash = computed(() => !!parlayMarketHash.value.trim() && !validHash(parlayMarketHash.value))
 const validStake = computed(() => /^\d+(?:\.\d{1,6})?$/.test(stakeAmount.value.trim()) && Number(stakeAmount.value)>0)
-const canCreate = computed(() => !busy.value && !!wallet.value && validStake.value && !invalidHash.value && legs.value.length>=2 && legs.value.length<=10)
+const canCreate = computed(() => !busy.value && !!wallet.value && validStake.value && legs.value.length>=2 && legs.value.length<=10)
 const states:Record<string,string> = {requesting:'待询价',quoted:'已报价',executing:'提交中',confirmed:'已确认',expired:'已过期',failed:'失败',unknown:'待核实',rejected:'已拒绝'}
 function marketName(question:string) {
   const text = (question || '').split(/[:：]/).pop()?.trim() || ''
@@ -96,7 +96,6 @@ async function createDraft() {
       body: JSON.stringify({
         wallet_id: wallet.value,
         stake_amount: stakeAmount.value.trim(),
-        parlay_market_hash: parlayMarketHash.value.trim() || null,
         legs: legs.value.map((l) => ({
           market_link_id: l.market_link_id,
           outcome_id: l.outcome_id,
@@ -108,8 +107,7 @@ async function createDraft() {
       parlays.value.unshift(resp.parlay)
       hashes.value[resp.parlay.id] = resp.parlay.parlay_market_hash || ''
       clearDraft()
-      parlayMarketHash.value = ''
-      message.value = '记录已创建，尚未下单。请在下方串关记录中获取报价。'
+      message.value = '记录已创建，尚未下单。请在下方开启监听，再到 SX Bet 发起询价。'
     }
   } catch (e) {
     message.value = e instanceof Error ? e.message : '创建串关失败'
@@ -118,7 +116,56 @@ async function createDraft() {
   }
 }
 
-async function bindQuote(id: string, hash:string) {
+const now = ref(Date.now())
+const active = ref('')
+const phase = ref('')
+const candidate = ref('')
+const deadline = ref(0)
+let stopFeed: (() => void) | undefined
+let clock: number | undefined
+function seconds(end: number) {
+  return Math.max(0, Math.floor((end - now.value) / 1000)) || 0
+}
+function recordState(item: any) {
+  if (item.state !== 'quoted') return states[item.state] || item.state
+  if (!item.quoted_percentage_odds) return '待询价'
+  return seconds(Date.parse(item.quote_expires_at)) ? '已报价' : '报价已过期'
+}
+function resetFeed() {
+  stopFeed?.()
+  active.value = candidate.value = phase.value = ''
+}
+function startFeed(item: any) {
+  resetFeed()
+  active.value = item.id
+  phase.value = 'connecting'
+  stopFeed = listenParlay(item, () => phase.value = 'ready', hash => {
+    if (!hash) {
+      phase.value = 'failed'
+      return
+    }
+    candidate.value = hash
+    deadline.value = Date.now() + 55000
+    phase.value = 'matched'
+  })
+}
+function startClock() {
+  now.value = Date.now()
+  clock ??= window.setInterval(() => now.value = Date.now(), 500)
+}
+function cleanup() {
+  resetFeed()
+  clearInterval(clock)
+  clock = undefined
+}
+onMounted(startClock)
+onActivated(startClock)
+onDeactivated(cleanup)
+onBeforeUnmount(cleanup)
+
+async function bindQuote(id: string, hash:string, ttl = 60) {
+  if (active.value === id) ttl = Math.floor((deadline.value - Date.now()) / 1000)
+  if (ttl <= 0) return
   if (busy.value || !validHash(hash)) return
   busy.value = true
   message.value = ''
@@ -126,8 +173,10 @@ async function bindQuote(id: string, hash:string) {
     const updated = await api(`/parlays/${encodeURIComponent(id)}/quote`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
-      body: JSON.stringify({ parlay_market_hash: hash.trim() }),
+      body: JSON.stringify({ parlay_market_hash: hash.trim(), remaining_seconds: ttl }),
     })
+    if (active.value === id) resetFeed()
+    hashes.value[id] = updated.parlay_market_hash
     parlays.value = parlays.value.map((item) => (item.id === id ? updated : item))
   } catch (e) {
     message.value = e instanceof Error ? e.message : '获取报价失败'
@@ -136,14 +185,17 @@ async function bindQuote(id: string, hash:string) {
   }
 }
 
-async function executeParlay(id: string) {
+async function executeParlay(item: any) {
+  const id = item.id
+  if (!(Date.parse(item.quote_expires_at) > Date.now() + 1000)) return
   if (busy.value || !executionEnabled.value) return
   busy.value = true
   message.value = ''
   try {
     const updated = await api(`/parlays/${encodeURIComponent(id)}/execute`, {
       method: 'POST',
-      headers: csrfHeaders(),
+      headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
+      body: JSON.stringify({ parlay_market_hash: item.parlay_market_hash, percentage_odds: item.quoted_percentage_odds }),
     })
     parlays.value = parlays.value.map((item) => (item.id === id ? updated : item))
   } catch (e) {
@@ -222,11 +274,6 @@ onMounted(() => {
               <button v-for="amount in [1,5,10,20]" :key="amount" :disabled="busy" :aria-pressed="Number(stakeAmount)===amount" @click="stakeAmount=String(amount)">{{ amount }}</button>
             </div>
             <small v-if="!validStake" class="error">请输入正数，最多 6 位小数。</small>
-            <details>
-              <summary>绑定临时串关市场（可选）</summary>
-              <input v-model="parlayMarketHash" :disabled="busy" aria-label="临时市场哈希" placeholder="marketHash · 0x…" />
-            </details>
-            <small v-if="invalidHash" class="error">市场哈希须为 0x 加 64 位十六进制字符。</small>
             <button class="action" :disabled="!canCreate" @click="createDraft">{{ busy?'处理中…':'创建串关记录' }}</button>
             <small class="hint">{{ legs.length < 2 ? '至少选择 2 个不同盘口' : '创建记录不会下单。返还按单项赔率估算，以实际报价为准。' }}</small>
           </div>
@@ -245,7 +292,7 @@ onMounted(() => {
             <strong>{{ item.leg_count }} 串 1</strong>
             <time>{{ formatDateTime(item.created_at) }}</time>
             <b>{{ item.stake_amount }} {{ item.base_token_symbol }}</b>
-            <span class="state">{{ item.state==='quoted' && !item.quoted_percentage_odds ? '待询价' : states[item.state] || item.state }}</span>
+            <span class="state">{{ recordState(item) }}</span>
             <span v-if="item.pnl?.label">{{ item.pnl.label }}</span>
           </div>
           <div v-for="leg in item.legs" :key="leg.id" class="history-leg">
@@ -255,9 +302,31 @@ onMounted(() => {
           </div>
           <p v-if="item.quoted_decimal_odds">报价赔率 <strong>× {{ item.quoted_decimal_odds }}</strong>　预计返还 <strong>{{ item.expected_payout }} {{ item.base_token_symbol }}</strong></p>
           <div v-if="['requesting','quoted'].includes(item.state)" class="binding">
-            <input v-model="hashes[item.id]" :disabled="busy" aria-label="SX Bet 临时串关市场哈希" placeholder="填写 SX Bet 临时市场哈希 0x…" />
-            <button class="outline" :disabled="busy || !validHash(hashes[item.id] || '')" @click="bindQuote(item.id, hashes[item.id])">获取报价</button>
-            <button v-if="item.state==='quoted' && item.quoted_percentage_odds" class="action" :disabled="busy || !executionEnabled || hashes[item.id]?.trim().toLowerCase() !== item.parlay_market_hash" @click="executeParlay(item.id)">确认提交串关</button>
+            <template v-if="active === item.id">
+              <div class="feed">
+                <span v-if="phase === 'connecting'">正在连接 SX Bet…</span>
+                <span v-else-if="phase === 'ready'">监听中 · 请在 2 分钟内到 <a href="https://sx.bet/" target="_blank" rel="noopener noreferrer">SX Bet ↗</a> 选择相同盘口、方向和本金，点击 Request parlay。请保留本页。</span>
+                <span v-else-if="phase === 'failed'">连接中断或超时，未匹配到完整询价。请重新监听后再询价。</span>
+                <template v-else-if="seconds(deadline)">
+                  <span>发现相同组合和本金的公开询价，无法确认发起人。请确认你刚刚在官网询价。约剩 {{ seconds(deadline) }} 秒</span>
+                  <button class="outline" :disabled="busy" @click="bindQuote(item.id, candidate, seconds(deadline))">确认匹配并获取报价</button>
+                </template>
+                <span v-else>候选已过期，请重新监听并询价。</span>
+                <button class="outline" :disabled="busy" @click="resetFeed">关闭</button>
+              </div>
+            </template>
+            <template v-else>
+              <button class="outline" :disabled="busy || !!active" @click="startFeed(item)">开启询价监听</button>
+              <template v-if="item.quoted_percentage_odds">
+                <span>本地有效期 {{ seconds(Date.parse(item.quote_expires_at)) }} 秒</span>
+                <button class="action" :disabled="busy || !executionEnabled || !seconds(Date.parse(item.quote_expires_at))" @click="executeParlay(item)">确认提交串关</button>
+              </template>
+              <details>
+                <summary>手动获取报价</summary>
+                <input v-model="hashes[item.id]" :disabled="busy" aria-label="SX Bet 临时串关市场哈希" placeholder="市场哈希 0x…" />
+                <button class="outline" :disabled="busy || !validHash(hashes[item.id] || '')" @click="bindQuote(item.id, hashes[item.id])">获取报价</button>
+              </details>
+            </template>
           </div>
           <details v-else-if="item.parlay_market_hash"><summary>市场哈希</summary>{{ item.parlay_market_hash }}</details>
         </article>
@@ -331,6 +400,7 @@ details[open] summary { margin-bottom:8px }
 .record b { margin-left:auto }
 .history-leg { padding:8px 0; gap:14px }
 .history-leg small { margin-left:auto }
+.feed { display:flex; flex-wrap:wrap; align-items:center; gap:12px; background:#edf8f2; padding:14px; border-radius:12px; line-height:1.7 }
 .binding { margin-top:14px }
 .binding input { flex:1 1 200px }
 .binding .outline { height:43px; padding:0 14px }
