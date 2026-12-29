@@ -22,6 +22,7 @@ MARKET_CATEGORY_BY_TYPE: dict[int, str] = {
     1: "1x2",
     2: "totals",
     3: "spreads",
+    28: "totals",
     52: "dnb",
     88: "moneyline",
     226: "moneyline",
@@ -206,8 +207,9 @@ def discover_events(
     window_start: datetime | None = None,
     window_hours: int = 36,
     default_base_token: str = "0x6629ce1cf35cc1329ebb4f63202f3f197b3f050b",
-    max_pages: int = 20,
-    page_size: int = 50,
+    max_pages: int = 30,
+    page_size: int = 100,
+    only_main_line: bool = True,
 ) -> list[NormalizedEvent]:
     if sport not in SPORT_IDS:
         raise ValueError(f"unsupported sport: {sport}")
@@ -217,12 +219,14 @@ def discover_events(
 
     grouped: dict[str, NormalizedEvent] = {}
     seen_hashes: set[str] = set()
+    seen_next_keys: set[str] = set()
     next_key: str | None = None
     for _ in range(max_pages):
         try:
             body = client.get_active_markets(
                 sport_ids=[sport_id],
                 league_ids=list(NBA_LEAGUE_IDS) if sport == "nba" else None,
+                only_main_line=only_main_line,
                 page_size=page_size,
                 next_key=next_key,
             )
@@ -267,8 +271,9 @@ def discover_events(
                 grouped[event_id] = event
             event.markets.append(market)
         next_key = body.get("nextKey") if isinstance(body, dict) else None
-        if not next_key:
+        if not next_key or next_key in seen_next_keys:
             break
+        seen_next_keys.add(next_key)
     return sorted(grouped.values(), key=lambda ev: (ev.starts_at, ev.sport_x_event_id))
 
 

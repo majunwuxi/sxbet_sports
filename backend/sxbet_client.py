@@ -170,11 +170,11 @@ class SxBetClient:
         if sport_ids:
             params["sportIds"] = ",".join(str(x) for x in sport_ids)
         if league_ids:
-            params["leagueIds"] = ",".join(str(x) for x in league_ids)
+            params["leagueId"] = ",".join(str(x) for x in league_ids)
         if only_main_line:
             params["onlyMainLine"] = "true"
         if next_key:
-            params["nextKey"] = next_key
+            params["paginationKey"] = next_key
         body = self._request("GET", "/markets/active", params=params)
         data = body.get("data")
         return data if isinstance(data, dict) else {}
