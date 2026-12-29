@@ -147,8 +147,7 @@ def _prompt_wallet(index: int) -> tuple[dict, dict]:
 
 def _quote_json(obj: object) -> str:
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-    if "'" in raw:
-        raise ValueError("JSON 内容不应包含单引号，请检查钱包名称。")
+    raw = raw.replace("'", r"\u0027")
     return f"'{raw}'"
 
 

@@ -351,7 +351,7 @@ class SxBetAdapter:
                 percentage_odds=percentage_odds,
                 salt=used_salt,
                 expiry=expiry,
-                maker=self.wallet.wallet_address,
+                maker=self.wallet.signer_address,
                 is_maker_betting_outcome_one=is_outcome_one,
             )
             signature = sign_eip712_order(cred.private_key.get_secret_value(), domain, order)

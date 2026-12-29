@@ -29,7 +29,7 @@ def test_init_env_generates_valid_config_without_leaking_secrets(tmp_path: Path,
         "n",                        # agent token
         "n",                        # testnet
         "y",                        # configure wallets
-        "My EOA",                   # wallet 1 label
+        "wellmax's SX Bet",         # wallet 1 label (contains apostrophe)
         "EOA",                      # wallet 1 type
         "y",                        # add wallet 2
         "My Proxy",                 # wallet 2 label
@@ -71,6 +71,7 @@ def test_init_env_generates_valid_config_without_leaking_secrets(tmp_path: Path,
     assert "p%40ss%23word%2F123%3F" in loaded.database_url.get_secret_value()
     assert loaded.parlay_execution_enabled is True
     assert len(loaded.wallets) == 2
+    assert loaded.wallets[0].label == "wellmax's SX Bet"
     assert loaded.wallets[0].wallet_address == eoa.address.lower()
     assert loaded.wallets[0].signer_address == eoa.address.lower()
     assert loaded.wallets[1].wallet_address == proxy_addr.lower()
