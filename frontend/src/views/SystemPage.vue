@@ -46,6 +46,7 @@ const jobKind = (kind: string) =>
       result_poll: '赛果查询',
       trade_reconcile: '订单对账',
       combo_reconcile: '组合对账',
+      parlay_reconcile: '串关对账',
       cleanup: '数据清理',
       combo_watchdog: '组合持仓巡检',
       ou45_snapshot: '足球 O/U 4.5 价格快照',
@@ -174,8 +175,9 @@ async function load() {
     items.value = plan.items.map((x: Schedule) => ({ ...x, utc_time: x.utc_time.slice(0, 5) }))
     jobs.value = task.items
     workers.value = status.workers
-  } catch {
-    message.value = '加载失败，请检查服务状态。'
+    message.value = ''
+  } catch (e) {
+    message.value = e instanceof Error && e.message ? `加载失败：${e.message}` : '加载失败，请检查服务状态。'
   }
 }
 

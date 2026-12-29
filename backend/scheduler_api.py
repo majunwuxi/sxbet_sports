@@ -423,7 +423,14 @@ def queue_sync(request: Request, body: ManualSync):
 def jobs(
     request: Request,
     kind: Literal[
-        'sync', 'result_poll', 'trade_reconcile', 'combo_reconcile', 'cleanup', 'combo_watchdog', 'ou45_snapshot'
+        'sync',
+        'result_poll',
+        'trade_reconcile',
+        'combo_reconcile',
+        'parlay_reconcile',
+        'cleanup',
+        'combo_watchdog',
+        'ou45_snapshot',
     ]
     | None = None,
     status: Literal['pending', 'leased', 'done', 'cancelled', 'failed'] | None = None,
@@ -608,3 +615,43 @@ def system_status(request: Request):
             'sources': sources,
         },
     )
+
+
+@router.get('/audit-events')
+def audit_events(
+    request: Request,
+    start: datetime | None = Query(None, alias='from'),
+    end: datetime | None = Query(None, alias='to'),
+    limit: int = Query(100, ge=1, le=200),
+):
+    now = datetime.now(UTC)
+    start = start or now - timedelta(hours=24)
+    end = end or now
+    if start.tzinfo is None or end.tzinfo is None or end <= start:
+        return auth.error(request, 422, 'VALIDATION_ERROR', '时间范围无效')
+    with Session(request.app.state.engine) as db:
+        rows = list(
+            db.scalars(
+                select(AuditEvent)
+                .where(AuditEvent.created_at >= start, AuditEvent.created_at <= end)
+                .order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
+                .limit(limit)
+            )
+        )
+        return ok(
+            request,
+            {
+                'items': [
+                    {
+                        'id': str(e.id),
+                        'action': e.action,
+                        'entity_type': e.entity_type,
+                        'entity_id': str(e.entity_id) if e.entity_id else None,
+                        'details': e.details or {},
+                        'created_at': e.created_at.isoformat(),
+                    }
+                    for e in rows
+                ],
+                'window': {'from': start.isoformat(), 'to': end.isoformat()},
+            },
+        )
