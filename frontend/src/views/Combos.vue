@@ -135,11 +135,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="workspace-shell">
+  <div class="app-layout">
     <AppSidebar :open="menuOpen" @toggle="menuOpen = !menuOpen" />
-    <main class="workspace-main">
+    <main class="workspace">
       <AppTopbar breadcrumb="赛事与下单 / 串关交易" :username="session.username" @sign-out="signOut" />
-      <section class="content-card">
+      <section class="welcome-card">
         <header class="section-head">
           <div>
             <h2>SX Bet 串关交易 (Parlay RFQ)</h2>

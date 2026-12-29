@@ -553,3 +553,58 @@ def worker_status(request: Request):
                 ]
             },
         )
+
+
+@router.get('/system/status')
+def system_status(request: Request):
+    settings = request.app.state.settings
+    checked_at = datetime.now(UTC).isoformat()
+    db_status = 'ok'
+    sources = []
+    try:
+        with Session(request.app.state.engine) as db:
+            db.execute(text('SELECT 1'))
+            checked_at = db_now(db).isoformat()
+            for sport in ('football', 'nba'):
+                latest = db.scalar(
+                    select(SyncRun)
+                    .where(SyncRun.sport == sport)
+                    .order_by(SyncRun.started_at.desc().nulls_last(), SyncRun.scheduled_for.desc())
+                    .limit(1)
+                )
+                next_due = db.scalar(
+                    select(Job.due_at)
+                    .join(SyncRun, Job.sync_run_id == SyncRun.id)
+                    .where(SyncRun.sport == sport, Job.kind == 'sync', Job.status == 'pending')
+                    .order_by(Job.due_at.asc())
+                    .limit(1)
+                )
+                sources.append(
+                    {
+                        'sport': sport,
+                        'status': latest.status if latest else 'never',
+                        'last_finished_at': latest.finished_at.isoformat() if latest and latest.finished_at else None,
+                        'next_due_at': next_due.isoformat() if next_due else None,
+                    }
+                )
+    except Exception:
+        db_status = 'unavailable'
+    return ok(
+        request,
+        {
+            'configuration': {
+                'football_key_configured': bool(settings.get_api_football_keys()),
+                'nba_key_configured': bool(settings.balldontlie_key and settings.balldontlie_key.get_secret_value()),
+                'wallet_count': len(settings.wallets),
+                'combo_enabled': bool(settings.parlay_execution_enabled),
+                'parlay_enabled': bool(settings.parlay_execution_enabled),
+                'sx_chain_id': settings.sx_chain_id,
+                'sx_api_base_url': settings.sx_api_base_url,
+            },
+            'database': {
+                'status': db_status,
+                'checked_at': checked_at,
+            },
+            'sources': sources,
+        },
+    )

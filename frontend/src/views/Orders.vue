@@ -46,11 +46,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="workspace-shell">
+  <div class="app-layout">
     <AppSidebar :open="menuOpen" @toggle="menuOpen = !menuOpen" />
-    <main class="workspace-main">
+    <main class="workspace">
       <AppTopbar breadcrumb="账本与复盘 / 交易记录" :username="session.username" @sign-out="signOut" />
-      <section class="content-card">
+      <section class="welcome-card">
         <header class="section-head">
           <h2>交易记录（SX Bet 链上自动结算）</h2>
           <button class="secondary" @click="load">刷新</button>

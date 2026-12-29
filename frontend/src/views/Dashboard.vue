@@ -45,9 +45,9 @@ async function load() {
     {title:'待确认的赛事映射', paths:['/result-bindings/summary?sport=football&limit=4'],
       rows:(data:any)=>data.items.map((game:any)=>({label:game.home+' 对 '+game.away,time:game.starts_at,to:'/sports/football#binding-summary'})),
       count:(data:any)=>data.totals.needs_review, more:()=>false},
-    {title:'结果未知的交易', paths:['/trade-intents?state=unknown&limit=4&hide_settled=true','/combo-rfqs?state=unknown&limit=4&hide_settled=true'],
+    {title:'结果未知的交易', paths:['/trade-intents?state=unknown&limit=4','/parlays?state=unknown&limit=4'],
       rows:(data:any,i:number)=>data.items.map((order:any)=>({
-        label:(i?'组合订单':'单场订单')+' · '+String(order.id).slice(0,8),
+        label:(i?'串关订单':'单场订单')+' · '+String(order.id).slice(0,8),
         time:order.created_at,
         to:'/orders?state=unknown#trade-'+order.id,
       })),

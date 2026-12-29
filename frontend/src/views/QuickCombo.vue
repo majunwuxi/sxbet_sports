@@ -53,11 +53,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="workspace-shell">
+  <div class="app-layout">
     <AppSidebar :open="menuOpen" @toggle="menuOpen = !menuOpen" />
-    <main class="workspace-main">
+    <main class="workspace">
       <AppTopbar breadcrumb="赛事与下单 / 快速串关" :username="session.username" @sign-out="signOut" />
-      <section class="content-card">
+      <section class="welcome-card">
         <header class="section-head">
           <div>
             <h2>快速串关选腿</h2>
