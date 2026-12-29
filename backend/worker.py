@@ -399,21 +399,6 @@ def apply_work(
                         counts['missing'],
                         counts['error'],
                     )
-            elif job.kind == 'combo_watchdog':
-                if error:
-                    retry_or_fail(db, job, now, error, timedelta(minutes=5))
-                else:
-                    from .combo_reconcile import apply_combo_watchdog
-
-                    counts = apply_combo_watchdog(db, now, payload or {})
-                    finish_attempt(db, job, now, 'succeeded')
-                    job.status = 'done'
-                    log.info(
-                        'combo_watchdog scanned=%s confirmed=%s closed=%s',
-                        counts['scanned'],
-                        counts['confirmed'],
-                        counts['closed'],
-                    )
             else:
                 watch = db.scalar(select(WatchedGame).where(WatchedGame.id == job.watched_game_id).with_for_update())
                 game = db.scalar(select(Game).where(Game.id == watch.game_id).with_for_update())
@@ -587,9 +572,7 @@ def process_one(engine, settings, owner, client=None, lease_seconds=120) -> bool
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    from .external_order_sync import sync_external_orders
-    from .redeem import reconcile_stuck_redemptions
-    from .wallet_combo_activity import schedule_imported_combo_games, sync_wallet_combos
+    from .external_order_sync import sync_wallet_orders
 
     settings = get_settings()
     install_log_redaction(settings)
@@ -619,15 +602,9 @@ def main():
                     last_schedule = now
                 if now - last_external_sync >= external_sync_interval():
                     try:
-                        sync_wallet_combos(engine, settings, client=client)
-                        schedule_imported_combo_games(engine, settings)
-                        sync_external_orders(engine, settings)
+                        sync_wallet_orders(engine, settings)
                     except Exception:
                         log.exception('external_sync_failed')
-                    try:
-                        reconcile_stuck_redemptions(engine, settings, client=client)
-                    except Exception:
-                        log.exception('redeem_reconcile_failed')
                     last_external_sync = now
                 worked = process_one(engine, settings, str(worker_id), client=client)
                 from .result_binding import process_pending_binding
