@@ -91,3 +91,21 @@ def test_denial_diagnosis(status, check_status, expected):
     assert expected in caught.value.message and "secret" not in caught.value.message
     client.request_parlay.assert_called_once()
     client.get_realtime_token.assert_called_once_with("secret")
+
+
+def test_non_auth_rfq_error_preserves_detail_and_redacts_key():
+    client = Mock()
+    client.request_parlay.side_effect = SxBetApiError(
+        "sx_request_rejected",
+        "PARLAY_LEG_INACTIVE secret",
+        status_code=400,
+        error_detail={"message": "PARLAY_LEG_INACTIVE secret"},
+    )
+    adapter = SxBetAdapter(Mock(), Mock(), client)
+    adapter._credential = Mock()
+    adapter._credential.return_value.sx_api_key.get_secret_value.return_value = "secret"
+    with pytest.raises(TradingError) as caught:
+        adapter.request_parlay("token", LEGS)
+    assert caught.value.code == "sx_request_rejected"
+    assert "PARLAY_LEG_INACTIVE" in caught.value.message
+    assert "secret" not in caught.value.message

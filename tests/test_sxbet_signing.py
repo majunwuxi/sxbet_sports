@@ -18,6 +18,7 @@ from backend.sxbet_signing import (
     prob_to_decimal_odds,
     prob_to_percentage_odds,
     round_percentage_odds_to_ladder,
+    round_percentage_odds_to_ladder_up,
     serialize_order_for_api,
     sign_eip712_order,
     stake_to_base_units,
@@ -38,6 +39,18 @@ def test_odds_conversions_and_ladder_rounding():
     assert rounded == pct
     assert is_valid_ladder_odds(rounded, DEFAULT_LADDER_STEP_SIZE) is True
     assert is_valid_ladder_odds(raw, DEFAULT_LADDER_STEP_SIZE) is False
+
+
+def test_round_percentage_odds_to_ladder_up():
+    step = DEFAULT_LADDER_STEP_SIZE * 10**15
+    exact = 50 * 10**18
+    assert round_percentage_odds_to_ladder_up(exact, DEFAULT_LADDER_STEP_SIZE) == exact
+    assert round_percentage_odds_to_ladder_up(exact + 1, DEFAULT_LADDER_STEP_SIZE) == exact + step
+    assert round_percentage_odds_to_ladder_up(Decimal(exact) + Decimal("0.5"), DEFAULT_LADDER_STEP_SIZE) == exact + step
+    with pytest.raises(SigningError):
+        round_percentage_odds_to_ladder_up(10**20 - 1, DEFAULT_LADDER_STEP_SIZE)
+    with pytest.raises(SigningError):
+        round_percentage_odds_to_ladder_up(0, DEFAULT_LADDER_STEP_SIZE)
 
 
 def test_payout_and_base_units():

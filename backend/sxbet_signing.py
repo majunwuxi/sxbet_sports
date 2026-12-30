@@ -108,6 +108,26 @@ def round_percentage_odds_to_ladder(raw_percentage_odds: int | str | Decimal, st
     return result
 
 
+def round_percentage_odds_to_ladder_up(
+    raw_percentage_odds: int | str | Decimal, step_size: int = DEFAULT_LADDER_STEP_SIZE
+) -> int:
+    """Round percentageOdds up to a valid multiple of step_size * 10^15."""
+    if not isinstance(step_size, int) or isinstance(step_size, bool) or step_size <= 0:
+        raise SigningError("oddsLadderStepSize 无效")
+    raw = parse_decimal(raw_percentage_odds, "percentageOdds")
+    if raw <= 0 or raw >= ODDS_SCALE:
+        raise SigningError("percentageOdds 必须在 (0, 10^20) 之间")
+    step = Decimal(step_size) * LADDER_BASE_UNIT
+    with localcontext() as ctx:
+        ctx.prec = 60
+        quotient, remainder = divmod(raw, step)
+        rounded = (quotient + (1 if remainder else 0)) * step
+    result = int(rounded)
+    if result <= 0 or result >= int(ODDS_SCALE):
+        raise SigningError("阶梯取整后的 percentageOdds 超出有效范围")
+    return result
+
+
 def is_valid_ladder_odds(percentage_odds: int, step_size: int = DEFAULT_LADDER_STEP_SIZE) -> bool:
     if not isinstance(step_size, int) or step_size <= 0:
         return False

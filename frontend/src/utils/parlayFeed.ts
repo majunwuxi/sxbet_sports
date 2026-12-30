@@ -9,13 +9,14 @@ interface Ticket {
 
 const channel = 'parlay_markets:global'
 
-function matches(ticket: Ticket, data: any): boolean {
+export function matches(ticket: Ticket, data: any): boolean {
   if (!/^0x[\da-f]{64}$/i.test(data?.marketHash) ||
       !ticket.base_token || ticket.base_token.toLowerCase() !== data.baseToken?.toLowerCase() ||
       !Array.isArray(data.legs) || data.legs.length !== ticket.legs.length ||
       !/^\d+(\.\d{1,6})?$/.test(ticket.stake_amount)) return false
   const [whole, fraction = ''] = ticket.stake_amount.split('.')
-  if (data.requestSize !== undefined && data.requestSize !== BigInt(whole + fraction.padEnd(6, '0')).toString()) return false
+  const hasSize = data.requestSize != null && data.requestSize !== ''
+  if (hasSize && data.requestSize !== BigInt(whole + fraction.padEnd(6, '0')).toString()) return false
   const remaining = new Map(ticket.legs.map(l => [l.market_hash.toLowerCase(), l.is_outcome_one]))
   for (const leg of data.legs) {
     const key = leg?.marketHash?.toLowerCase()
@@ -61,7 +62,8 @@ export function listenParlay(ticket: Ticket, ready: () => void, finish: (hash?: 
             ready()
           }
           const data = msg.push?.pub?.data
-          if (subscribed && msg.push?.channel === channel && matches(ticket, data)) return end(data.marketHash, data.requestSize !== undefined)
+          const hasSize = data?.requestSize != null && data.requestSize !== ''
+          if (subscribed && msg.push?.channel === channel && matches(ticket, data)) return end(data.marketHash, hasSize)
         } catch { continue }
       }
     }

@@ -191,7 +191,7 @@ async function directQuote(id: string) {
   }
 }
 
-async function bindQuote(id: string, hash:string, ttl = 60) {
+async function bindQuote(id: string, hash:string, ttl = 45) {
   if (active.value === id) ttl = Math.floor((deadline.value - Date.now()) / 1000)
   if (ttl <= 0) return
   if (busy.value || !validHash(hash)) return
@@ -322,6 +322,7 @@ onMounted(() => {
             <time>{{ formatDateTime(item.created_at) }}</time>
             <b>{{ item.stake_amount }} {{ item.base_token_symbol }}</b>
             <span class="state">{{ recordState(item) }}</span>
+            <span v-if="item.error_code" class="error">{{ item.error_code }}</span>
             <span v-if="item.pnl?.label">{{ item.pnl.label }}</span>
           </div>
           <div v-for="leg in item.legs" :key="leg.id" class="history-leg">

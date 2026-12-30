@@ -194,7 +194,19 @@ class SxBetAdapter:
                 else:
                     detail = "同一 API Key 可获取实时令牌，但无法直接询价。可开启官网询价监听"
                 raise TradingError(f"rfq_http_{status}", f"SX 直接询价{reason}（HTTP {status}）。{detail}") from exc
-            raise TradingError(exc.code, "SX 直接询价失败，未提交订单", retry_after=exc.retry_after) from exc
+            api_key = cred.sx_api_key.get_secret_value()
+            raw_detail = ""
+            if isinstance(getattr(exc, "error_detail", None), dict):
+                raw_detail = str(exc.error_detail.get("message") or exc.error_detail.get("error") or "").strip()
+            detail = (raw_detail or exc.message or exc.code).strip()
+            if api_key:
+                detail = detail.replace(api_key, "[redacted]")
+            detail = detail[:200]
+            raise TradingError(
+                exc.code,
+                f"SX 直接询价失败（{detail}），未提交订单。可改用官网询价监听",
+                retry_after=exc.retry_after,
+            ) from exc
 
     def get_orderbook(self, market_hash: str) -> dict[str, Any]:
         cred = self._credential()
@@ -493,7 +505,17 @@ class SxBetAdapter:
             )
         except SxBetApiError as exc:
             if exc.status_code in (400, 401, 403, 422):
-                return used_salt, SubmitOrderResult(ok=False, state="rejected", error_code=exc.code, message=exc.message)
+                raw_code = ""
+                if isinstance(getattr(exc, "error_detail", None), dict):
+                    val = exc.error_detail.get("message")
+                    if isinstance(val, str) and val.strip():
+                        raw_code = val.strip()
+                if not raw_code and exc.message:
+                    raw_code = exc.message.strip()
+                error_code = str(raw_code or exc.code)[:80]
+                return used_salt, SubmitOrderResult(
+                    ok=False, state="rejected", error_code=error_code, message=exc.message
+                )
             return used_salt, SubmitOrderResult(ok=False, state="unknown", error_code=exc.code, message=exc.message)
 
         data = response.get("data")

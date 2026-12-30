@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -35,12 +37,13 @@ from .risk_limits import release_buy_budget, reserve_buy_budget
 from .scheduler import db_now
 from .sxbet_signing import (
     DEFAULT_LADDER_STEP_SIZE,
+    base_units_to_decimal,
     canonical_decimal,
     expected_payout,
     parse_decimal,
     percentage_odds_to_prob,
     prob_to_decimal_odds,
-    round_percentage_odds_to_ladder,
+    round_percentage_odds_to_ladder_up,
 )
 from .trading import wallet_for
 
@@ -172,31 +175,87 @@ def request_parlay_quote(engine, settings, parlay_id, adapter_cls=SxBetAdapter) 
             ticket.updated_at = now
             db.add(ParlayEvent(id=uuid.uuid4(), parlay_id=parlay_id, state="requesting", code="rfq_created"))
 
-    for attempt in range(5):
+    for attempt in range(12):
         try:
             return bind_and_quote_parlay(engine, settings, parlay_id, mhash, adapter_cls, require_bound=True)
         except TradingError as exc:
-            if exc.code not in ("sx_market_missing", "parlay_no_quote") or attempt == 4:
+            if exc.code not in ("sx_market_missing", "parlay_no_quote") or attempt == 11:
                 raise
             time.sleep(0.5)
     raise AssertionError("unreachable")
 
 
-def _verify_market(adapter, mhash: str, legs: dict[str, bool]) -> None:
+def _verify_market(adapter, mhash: str, legs: dict[str, bool]) -> dict[str, Any]:
     from .sxbet_client import SxBetApiError
     try:
         market = adapter.client.find_market(mhash)
     except SxBetApiError as exc:
         raise TradingError(exc.code, exc.message) from exc
     remote = market.get("legs") or []
-    if not isinstance(remote, list) or any(
-        not isinstance(leg, dict) or type(leg.get("bettingOutcomeOne")) is not bool for leg in remote
+    if not isinstance(remote, list) or len(remote) != len(legs) or len(legs) < 2 or any(
+        not isinstance(leg, dict) for leg in remote
     ):
-        raise TradingError("parlay_unverified", "SX 未返回完整的串关方向")
-    if len(remote) != len(legs) or len(legs) < 2 or {
-        str(leg.get("marketHash")).lower(): leg.get("bettingOutcomeOne") for leg in remote
-    } != legs:
         raise TradingError("parlay_unverified", "无法核实 SX 串关的全部盘口及方向，已停止操作")
+    remote_hashes = [str(leg.get("marketHash") or "").lower() for leg in remote]
+    if len(set(remote_hashes)) != len(legs) or set(remote_hashes) != set(legs.keys()):
+        raise TradingError("parlay_unverified", "无法核实 SX 串关的全部盘口及方向，已停止操作")
+    for leg in remote:
+        if "status" in leg and leg["status"] is not None and str(leg["status"]).upper() != "ACTIVE":
+            raise TradingError("parlay_leg_inactive", "串关中存在不可用的底层盘口")
+        if "bettingOutcomeOne" in leg and leg["bettingOutcomeOne"] is not None:
+            side = leg["bettingOutcomeOne"]
+            leg_hash = str(leg.get("marketHash") or "").lower()
+            if type(side) is not bool or side != legs[leg_hash]:
+                raise TradingError("parlay_unverified", "无法核实 SX 串关的全部盘口及方向，已停止操作")
+    return market
+
+
+def _parlay_min_expiry_seconds(meta: dict[str, Any], market: dict[str, Any], now_ts: int) -> int:
+    betting_delay = meta.get("bettingDelay") or {}
+    sport_map = betting_delay.get("sportIdToMs") or {}
+    league_map = betting_delay.get("leagueIdToMs") or {}
+    try:
+        live_default = int(betting_delay.get("liveMsDefault") or 8000)
+    except (TypeError, ValueError):
+        live_default = 8000
+    try:
+        pregame_default = int(betting_delay.get("pregameMsDefault") or 0)
+    except (TypeError, ValueError):
+        pregame_default = 0
+
+    legs = market.get("legs")
+    items = legs if isinstance(legs, list) and legs else [market]
+    max_delay_ms = 0
+    for leg in items:
+        if not isinstance(leg, dict):
+            continue
+        game_time = leg.get("gameTime")
+        is_live = False
+        if isinstance(game_time, (int, float)) and not isinstance(game_time, bool):
+            is_live = int(game_time) <= now_ts
+        elif leg.get("liveEnabled") is True and game_time is None:
+            is_live = True
+        if is_live:
+            league_key = str(leg.get("leagueId")) if leg.get("leagueId") is not None else None
+            sport_key = str(leg.get("sportId")) if leg.get("sportId") is not None else None
+            raw_delay = (
+                league_map.get(league_key)
+                if league_key and league_key in league_map
+                else (
+                    sport_map.get(sport_key)
+                    if sport_key and sport_key in sport_map
+                    else live_default
+                )
+            )
+            try:
+                delay_ms = int(raw_delay)
+            except (TypeError, ValueError):
+                delay_ms = live_default
+        else:
+            delay_ms = pregame_default
+        if delay_ms > max_delay_ms:
+            max_delay_ms = delay_ms
+    return max(3, math.ceil(max_delay_ms / 1000) + 3)
 
 
 def bind_and_quote_parlay(
@@ -215,6 +274,7 @@ def bind_and_quote_parlay(
             raise TradingError("not_found", "串关记录不存在")
         wallet = wallet_for(settings, parlay.wallet_id)
         stake = parlay.stake_amount
+        decimals = parlay.base_token_decimals
         started = db_now(db)
         original_hash = parlay.parlay_market_hash
         if require_bound and original_hash != mhash:
@@ -232,10 +292,24 @@ def bind_and_quote_parlay(
     step_size = int(meta.get("oddsLadderStepSize") or DEFAULT_LADDER_STEP_SIZE)
     book = adapter.get_orderbook(mhash)
     rows = book.get("outcomeOne") or []
-    if not isinstance(rows, list) or not rows or not rows[0].get("percentageOdds"):
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict) or not rows[0].get("percentageOdds"):
         raise TradingError("parlay_no_quote", "当前串关市场暂无做市商报价，请等待或刷新")
     raw_pct = rows[0]["percentageOdds"]
-    pct = round_percentage_odds_to_ladder(raw_pct, step_size)
+    cumulative_size = Decimal(0)
+    saw_size = False
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("percentageOdds"):
+            continue
+        raw_pct = row["percentageOdds"]
+        size_val = row.get("size")
+        if size_val not in (None, ""):
+            saw_size = True
+            cumulative_size += base_units_to_decimal(size_val, decimals)
+            if cumulative_size >= stake:
+                break
+        elif not saw_size:
+            break
+    pct = round_percentage_odds_to_ladder_up(raw_pct, step_size)
     prob = percentage_odds_to_prob(pct)
     dec_odds = prob_to_decimal_odds(prob)
     payout = expected_payout(stake, prob)
@@ -290,7 +364,8 @@ def execute_parlay(
         )}
 
     adapter = adapter_cls(settings, wallet)
-    _verify_market(adapter, mhash, legs)
+    market = _verify_market(adapter, mhash, legs)
+    meta = adapter.get_metadata()
     inspection = adapter.inspect_order(mhash, base_token, stake, pct, "IOC")
     with Session(engine) as db, db.begin():
         parlay = db.scalar(select(ParlayRequest).where(ParlayRequest.id == parlay_id).with_for_update())
@@ -299,10 +374,12 @@ def execute_parlay(
         if parlay.parlay_market_hash != mhash or parlay.quoted_percentage_odds != pct or not parlay.quote_expires_at:
             raise TradingError("parlay_changed", "串关报价已变更，请重新确认")
         now = db_now(db)
-        # SX may reject a late IOC. Never extend the original quote or retry a write.
-        expiry = min(int(parlay.quote_expires_at.timestamp()), int(now.timestamp()) + 15)
-        if expiry <= int(now.timestamp()) + 3:
-            raise TradingError("parlay_expired", "串关报价即将过期")
+        now_ts = int(now.timestamp())
+        min_ttl = _parlay_min_expiry_seconds(meta, market, now_ts)
+        # SX may reject a late IOC or an expiry inside bettingDelay + 2s. Never extend the original quote.
+        expiry = min(int(parlay.quote_expires_at.timestamp()), now_ts + max(15, min_ttl + 2))
+        if expiry <= now_ts + min_ttl:
+            raise TradingError("parlay_expired", "串关报价剩余时间不足以满足 SX 投注延迟窗口，请重新询价")
         reserve_buy_budget(db, settings, parlay.wallet_id, parlay.id, stake, inspection.balance)
         parlay.state = "executing"
         parlay.updated_at = db_now(db)
@@ -338,14 +415,21 @@ def execute_parlay(
         if parlay.state != "executing":
             return parlay_data(db, parlay)
         parlay.external_order_id = result.external_order_id
-        parlay.error_code = result.error_code
+        parlay.error_code = (result.error_code or result.message or "")[:80] or None
         if result.state in ("rejected", "cancelled", "expired"):
             parlay.state = "failed" if result.state == "cancelled" else result.state
             release_buy_budget(db, parlay.id)
         else:
             parlay.state = "unknown" if result.state == "unknown" else "executing"
         parlay.updated_at = now
-        db.add(ParlayEvent(id=uuid.uuid4(), parlay_id=parlay.id, state=parlay.state, code=result.error_code))
+        db.add(
+            ParlayEvent(
+                id=uuid.uuid4(),
+                parlay_id=parlay.id,
+                state=parlay.state,
+                code=(parlay.error_code or result.state)[:80],
+            )
+        )
         return parlay_data(db, parlay)
 
 

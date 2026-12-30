@@ -12,11 +12,20 @@ import httpx
 
 
 class SxBetApiError(Exception):
-    def __init__(self, code: str, message: str, *, status_code: int | None = None, retry_after: int | None = None):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: int | None = None,
+        error_detail: dict[str, Any] | None = None,
+    ):
         self.code = code
         self.message = message
         self.status_code = status_code
         self.retry_after = retry_after
+        self.error_detail = error_detail
         super().__init__(message)
 
 
@@ -132,12 +141,14 @@ class SxBetClient:
 
         if response.status_code >= 400:
             err_msg = ""
-            if isinstance(body, dict):
-                err_msg = str(body.get("message") or body.get("error") or "")
+            err_detail = body if isinstance(body, dict) else None
+            if err_detail is not None:
+                err_msg = str(err_detail.get("message") or err_detail.get("error") or "")
             raise SxBetApiError(
                 "sx_request_rejected",
                 err_msg or f"SX Bet 拒绝请求 ({response.status_code})",
                 status_code=response.status_code,
+                error_detail=err_detail,
             )
         if not isinstance(body, dict):
             raise SxBetApiError("sx_invalid_response", "SX Bet 响应格式无效", status_code=response.status_code)
